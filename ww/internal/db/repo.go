@@ -131,26 +131,6 @@ func GetOrCreateRepoName(db *sql.DB, sourcePath string) (string, error) {
 	return name, nil
 }
 
-// RepoNameForPath returns the repo name for the given source path.
-// Returns empty string when no repo matches the path.
-func RepoNameForPath(db *sql.DB, sourcePath string) (string, error) {
-	if db == nil {
-		return "", fmt.Errorf("repo name for path: db is nil")
-	}
-
-	normalizedPath := normalizeRepoPath(sourcePath)
-
-	var name string
-	err := db.QueryRow("SELECT name FROM repos WHERE source_path = ?;", normalizedPath).Scan(&name)
-	if err == nil {
-		return name, nil
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return "", fmt.Errorf("repo name for path: %w", err)
-}
-
 // WorkspaceAt returns the name of the pool workspace at wsPath and the source
 // repo it was created from. found is false when no workspace is recorded there.
 func WorkspaceAt(db *sql.DB, wsPath string) (name, sourcePath string, found bool, err error) {

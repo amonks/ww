@@ -62,7 +62,7 @@ func OpenWithOptions(opts Options) (*Pool, error) {
 		return nil, err
 	}
 
-	dbStore, err := db.Open(dbPath, db.OpenOptions{})
+	dbStore, err := db.Open(dbPath)
 	if err != nil {
 		return nil, err
 	}

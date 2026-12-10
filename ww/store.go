@@ -32,7 +32,7 @@ func (s *Store) FindAvailableWorkspace(repoName string) (*WorkspaceInfo, error) 
 		FROM workspaces WHERE repo = ? AND status = ?
 		ORDER BY name LIMIT 1;`, repoName, StatusAvailable)
 
-	ws, err := scanWorkspaceRow(row, repoName)
+	ws, err := scanWorkspace(row, repoName, false)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -69,7 +69,7 @@ func (s *Store) AcquireAvailableWorkspace(repoName string, ws WorkspaceInfo) (*W
 		StatusAvailable,
 	)
 
-	updated, err := scanWorkspaceRow(row, repoName)
+	updated, err := scanWorkspace(row, repoName, false)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -104,24 +104,28 @@ func (s *Store) InsertWorkspace(ws WorkspaceInfo) error {
 }
 
 func (s *Store) ListWorkspaces(repoName string) ([]WorkspaceInfo, error) {
+	return s.queryWorkspaces(repoName, "list workspaces")
+}
+
+func (s *Store) queryWorkspaces(repoName, errCtx string) ([]WorkspaceInfo, error) {
 	rows, err := s.db.Query(`SELECT name, path, purpose, rev, status, acquired_by_pid,
 		provisioned, created_at, updated_at, acquired_at
 		FROM workspaces WHERE repo = ?;`, repoName)
 	if err != nil {
-		return nil, fmt.Errorf("list workspaces: %w", err)
+		return nil, fmt.Errorf("%s: %w", errCtx, err)
 	}
 	defer rows.Close()
 
 	var items []WorkspaceInfo
 	for rows.Next() {
-		ws, err := scanWorkspaceRows(rows, repoName)
+		ws, err := scanWorkspace(rows, repoName, true)
 		if err != nil {
 			return nil, err
 		}
 		items = append(items, *ws)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list workspaces: %w", err)
+		return nil, fmt.Errorf("%s: %w", errCtx, err)
 	}
 	return items, nil
 }
@@ -205,7 +209,7 @@ func (s *Store) GetWorkspaceByName(repoName, name string) (*WorkspaceInfo, error
 		provisioned, created_at, updated_at, acquired_at
 		FROM workspaces WHERE repo = ? AND name = ?;`, repoName, name)
 
-	ws, err := scanWorkspaceRow(row, repoName)
+	ws, err := scanWorkspace(row, repoName, false)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("workspace not found: %s", name)
@@ -231,24 +235,9 @@ func (s *Store) DeleteWorkspace(repoName, name string) error {
 }
 
 func (s *Store) DeleteWorkspaces(repoName string) ([]WorkspaceInfo, string, error) {
-	rows, err := s.db.Query(`SELECT name, path, purpose, rev, status, acquired_by_pid,
-		provisioned, created_at, updated_at, acquired_at
-		FROM workspaces WHERE repo = ?;`, repoName)
+	items, err := s.queryWorkspaces(repoName, "load workspaces")
 	if err != nil {
-		return nil, "", fmt.Errorf("load workspaces: %w", err)
-	}
-	defer rows.Close()
-
-	var items []WorkspaceInfo
-	for rows.Next() {
-		ws, err := scanWorkspaceRows(rows, repoName)
-		if err != nil {
-			return nil, "", err
-		}
-		items = append(items, *ws)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", fmt.Errorf("load workspaces: %w", err)
+		return nil, "", err
 	}
 
 	var sourcePath string
@@ -293,17 +282,17 @@ func (s *Store) NextWorkspaceName(repoName string) (string, error) {
 	return fmt.Sprintf("ws-%03d", maxNum+1), nil
 }
 
-func scanWorkspaceRow(row *sql.Row, repoName string) (*WorkspaceInfo, error) {
-	var ws WorkspaceInfo
-	ws.Repo = repoName
-	var status string
-	var acquiredBy sql.NullInt64
-	var provisioned int
-	var createdAt string
-	var updatedAt string
-	var acquiredAt string
-
-	err := row.Scan(
+func scanWorkspace(scanner interface{ Scan(...any) error }, repoName string, wrapScanErr bool) (*WorkspaceInfo, error) {
+	var (
+		ws          = WorkspaceInfo{Repo: repoName}
+		status      string
+		acquiredBy  sql.NullInt64
+		provisioned int
+		createdAt   string
+		updatedAt   string
+		acquiredAt  string
+	)
+	if err := scanner.Scan(
 		&ws.Name,
 		&ws.Path,
 		&ws.Purpose,
@@ -314,122 +303,34 @@ func scanWorkspaceRow(row *sql.Row, repoName string) (*WorkspaceInfo, error) {
 		&createdAt,
 		&updatedAt,
 		&acquiredAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	parsed, err := hydrateWorkspaceInfo(
-		ws.Name,
-		repoName,
-		ws.Path,
-		ws.Purpose,
-		ws.Rev,
-		status,
-		acquiredBy,
-		provisioned,
-		createdAt,
-		updatedAt,
-		acquiredAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return parsed, nil
-}
-
-func scanWorkspaceRows(rows *sql.Rows, repoName string) (*WorkspaceInfo, error) {
-	var name string
-	var path string
-	var purpose string
-	var rev string
-	var status string
-	var acquiredBy sql.NullInt64
-	var provisioned int
-	var createdAt string
-	var updatedAt string
-	var acquiredAt string
-	if err := rows.Scan(
-		&name,
-		&path,
-		&purpose,
-		&rev,
-		&status,
-		&acquiredBy,
-		&provisioned,
-		&createdAt,
-		&updatedAt,
-		&acquiredAt,
 	); err != nil {
-		return nil, fmt.Errorf("scan workspace: %w", err)
-	}
-
-	parsed, err := hydrateWorkspaceInfo(
-		name,
-		repoName,
-		path,
-		purpose,
-		rev,
-		status,
-		acquiredBy,
-		provisioned,
-		createdAt,
-		updatedAt,
-		acquiredAt,
-	)
-	if err != nil {
+		if wrapScanErr {
+			return nil, fmt.Errorf("scan workspace: %w", err)
+		}
 		return nil, err
 	}
 
-	return parsed, nil
-}
-
-func hydrateWorkspaceInfo(
-	name string,
-	repoName string,
-	path string,
-	purpose string,
-	rev string,
-	status string,
-	acquiredBy sql.NullInt64,
-	provisioned int,
-	createdAt string,
-	updatedAt string,
-	acquiredAt string,
-) (*WorkspaceInfo, error) {
-	createdAtTime, err := parseWorkspaceTime(createdAt)
-	if err != nil {
+	var err error
+	if ws.CreatedAt, err = parseWorkspaceTime(createdAt); err != nil {
 		return nil, fmt.Errorf("scan workspace created_at: %w", err)
 	}
-	updatedAtTime, err := parseWorkspaceTime(updatedAt)
-	if err != nil {
+	if ws.UpdatedAt, err = parseWorkspaceTime(updatedAt); err != nil {
 		return nil, fmt.Errorf("scan workspace updated_at: %w", err)
 	}
-	acquiredAtTime, err := parseOptionalWorkspaceTime(acquiredAt)
-	if err != nil {
+	if ws.AcquiredAt, err = parseWorkspaceTime(acquiredAt); err != nil {
 		return nil, fmt.Errorf("scan workspace acquired_at: %w", err)
 	}
 
-	ws := &WorkspaceInfo{
-		Name:        name,
-		Repo:        repoName,
-		Path:        paths.NormalizePath(path),
-		Purpose:     purpose,
-		Rev:         rev,
-		Status:      Status(status),
-		Provisioned: provisioned == 1,
-		CreatedAt:   createdAtTime,
-		UpdatedAt:   updatedAtTime,
-		AcquiredAt:  acquiredAtTime,
-	}
-	if acquiredBy.Valid {
-		ws.AcquiredByPID = int(acquiredBy.Int64)
-	}
+	ws.Path = paths.NormalizePath(ws.Path)
+	ws.Status = Status(status)
 	if ws.Status == "" {
 		ws.Status = StatusAvailable
 	}
-	return ws, nil
+	ws.Provisioned = provisioned == 1
+	if acquiredBy.Valid {
+		ws.AcquiredByPID = int(acquiredBy.Int64)
+	}
+	return &ws, nil
 }
 
 func parseWorkspaceTime(value string) (time.Time, error) {
@@ -439,17 +340,7 @@ func parseWorkspaceTime(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339Nano, value)
 }
 
-func parseOptionalWorkspaceTime(value string) (time.Time, error) {
-	if strings.TrimSpace(value) == "" {
-		return time.Time{}, nil
-	}
-	return time.Parse(time.RFC3339Nano, value)
-}
-
 func formatWorkspaceTime(value time.Time) string {
-	if value.IsZero() {
-		return time.Time{}.UTC().Format(time.RFC3339Nano)
-	}
 	return value.UTC().Format(time.RFC3339Nano)
 }
 

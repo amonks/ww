@@ -7,15 +7,6 @@ import (
 	"strings"
 )
 
-// WorkingDir returns the current working directory.
-func WorkingDir() (string, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return "", fmt.Errorf("get working directory: %w", err)
-	}
-	return normalizeWorkingDir(cwd), nil
-}
-
 // NormalizePath normalizes a file path by removing macOS-specific prefixes
 // like /private when the trimmed path refers to the same location.
 // This handles the common case where /var -> /private/var on macOS.
@@ -49,10 +40,6 @@ func NormalizePath(path string) string {
 		return path
 	}
 	return path
-}
-
-func normalizeWorkingDir(cwd string) string {
-	return NormalizePath(cwd)
 }
 
 // DefaultStateDir returns the default ww state directory.

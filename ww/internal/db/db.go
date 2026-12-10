@@ -14,17 +14,11 @@ type DB struct {
 	sql *sql.DB
 }
 
-// OpenOptions configures Open behavior.
-type OpenOptions struct {
-	// If true, skip the interactive confirmation prompt (for tests).
-	SkipConfirm bool
-}
-
 // Open opens (or creates) the database at path, applies migrations, configures
 // pragmas, clears repos rows a mistaken ww registered at a pool workspace
 // (see pruneWorkspaceRepos), and puts back creation times an acquire
 // overwrote (see restoreCreationTimes).
-func Open(path string, opts OpenOptions) (*DB, error) {
+func Open(path string) (*DB, error) {
 	if path == "" {
 		return nil, fmt.Errorf("open db: path is required")
 	}
@@ -73,30 +67,6 @@ func (db *DB) Close() error {
 		return nil
 	}
 	return db.sql.Close()
-}
-
-// Tx runs fn within a transaction.
-func (db *DB) Tx(fn func(tx *sql.Tx) error) error {
-	if db == nil || db.sql == nil {
-		return fmt.Errorf("transaction: db is nil")
-	}
-
-	tx, err := db.sql.Begin()
-	if err != nil {
-		return fmt.Errorf("transaction: begin: %w", err)
-	}
-
-	if err := fn(tx); err != nil {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil {
-			return fmt.Errorf("transaction: rollback after %v: %w", err, rollbackErr)
-		}
-		return err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("transaction: commit: %w", err)
-	}
-	return nil
 }
 
 // SqlDB returns the underlying *sql.DB for use by package stores.

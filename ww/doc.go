@@ -38,7 +38,7 @@
 //	}
 //	dbPath := filepath.Join(stateDir, "state.db")
 //
-//	dbStore, err := db.Open(dbPath, db.OpenOptions{})
+//	dbStore, err := db.Open(dbPath)
 //	if err != nil {
 //	    log.Fatal(err)
 //	}

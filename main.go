@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -90,15 +91,6 @@ func init() {
 	listCmd.Flags().BoolVar(&listAll, "all", false, "Show all workspaces including non-active ones")
 }
 
-// openPool opens the workspace pool using default options.
-func openPool() (*ww.Pool, error) {
-	pool, err := ww.Open()
-	if err != nil {
-		return nil, err
-	}
-	return pool, nil
-}
-
 // here is where the current directory sits relative to the pool.
 type here struct {
 	ww.Location
@@ -118,6 +110,20 @@ func locate(pool *ww.Pool) (here, error) {
 		return here{}, err
 	}
 	return here{Location: loc, dir: cwd}, nil
+}
+
+func withPool(fn func(pool *ww.Pool, h here) error) error {
+	pool, err := ww.Open()
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	h, err := locate(pool)
+	if err != nil {
+		return err
+	}
+	return fn(pool, h)
 }
 
 // rev pins a --rev revset to the change it names where it was typed.
@@ -148,94 +154,67 @@ func runAcquire(cmd *cobra.Command, args []string) error {
 	if err := ww.ValidateAcquirePurpose(acquirePurpose); err != nil {
 		return err
 	}
+	return withPool(func(pool *ww.Pool, h here) error {
+		rev, err := h.rev(acquireRev)
+		if err != nil {
+			return err
+		}
 
-	pool, err := openPool()
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
+		wsPath, err := pool.Acquire(h.Repo, ww.AcquireOptions{
+			Rev:     rev,
+			Purpose: acquirePurpose,
+		})
+		if err != nil {
+			return fmt.Errorf("acquire workspace: %w", err)
+		}
 
-	h, err := locate(pool)
-	if err != nil {
-		return err
-	}
-	rev, err := h.rev(acquireRev)
-	if err != nil {
-		return err
-	}
-
-	wsPath, err := pool.Acquire(h.Repo, ww.AcquireOptions{
-		Rev:     rev,
-		Purpose: acquirePurpose,
+		fmt.Println(wsPath)
+		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("acquire workspace: %w", err)
-	}
-
-	fmt.Println(wsPath)
-	return nil
 }
 
 func runRelease(cmd *cobra.Command, args []string) error {
-	pool, err := openPool()
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-
-	h, err := locate(pool)
-	if err != nil {
-		return err
-	}
-
-	// With no names, release the workspace the current directory is in.
-	if len(args) == 0 {
-		if h.Workspace == "" {
-			return fmt.Errorf("%s is not inside a pool workspace; name the workspaces to release", h.dir)
+	return withPool(func(pool *ww.Pool, h here) error {
+		// With no names, release the workspace the current directory is in.
+		if len(args) == 0 {
+			if h.Workspace == "" {
+				return fmt.Errorf("%s is not inside a pool workspace; name the workspaces to release", h.dir)
+			}
+			args = []string{h.Workspace}
 		}
-		args = []string{h.Workspace}
-	}
 
-	for _, wsName := range args {
-		if err := pool.ReleaseByName(h.Repo, wsName); err != nil {
-			return err
+		for _, wsName := range args {
+			if err := pool.ReleaseByName(h.Repo, wsName); err != nil {
+				return err
+			}
+			fmt.Printf("released workspace %s\n", wsName)
 		}
-		fmt.Printf("released workspace %s\n", wsName)
-	}
-	return nil
+		return nil
+	})
 }
 
 func runList(cmd *cobra.Command, args []string) error {
-	pool, err := openPool()
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
+	return withPool(func(pool *ww.Pool, h here) error {
+		items, err := pool.List(h.Repo)
+		if err != nil {
+			return fmt.Errorf("list workspaces: %w", err)
+		}
 
-	h, err := locate(pool)
-	if err != nil {
-		return err
-	}
+		items = filterWorkspaceList(items, listAll)
 
-	items, err := pool.List(h.Repo)
-	if err != nil {
-		return fmt.Errorf("list workspaces: %w", err)
-	}
+		if listJSON {
+			enc := jsontext.NewEncoder(os.Stdout, jsontext.WithIndent("  "), json.Deterministic(true))
+			return json.MarshalEncode(enc, items)
+		}
 
-	items = filterWorkspaceList(items, listAll)
+		if len(items) == 0 {
+			fmt.Println("No workspaces found for this repository.")
+			return nil
+		}
 
-	if listJSON {
-		enc := jsontext.NewEncoder(os.Stdout, jsontext.WithIndent("  "), json.Deterministic(true))
-		return json.MarshalEncode(enc, items)
-	}
-
-	if len(items) == 0 {
-		fmt.Println("No workspaces found for this repository.")
+		fmt.Print(formatWorkspaceTable(items, time.Now()))
 		return nil
-	}
-
-	fmt.Print(formatWorkspaceTable(items, time.Now()))
-	return nil
+	})
 }
 
 func filterWorkspaceList(items []ww.Info, includeAll bool) []ww.Info {
@@ -254,128 +233,94 @@ func filterWorkspaceList(items []ww.Info, includeAll bool) []ww.Info {
 }
 
 func runExec(cmd *cobra.Command, args []string) error {
-	pool, err := openPool()
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-
-	h, err := locate(pool)
-	if err != nil {
-		return err
-	}
-	rev, err := h.rev(execRev)
-	if err != nil {
-		return err
-	}
-
-	purpose := execPurpose
-	if purpose == "" {
-		purpose = "exec: " + args[0]
-	}
-
-	wsPath, err := pool.Acquire(h.Repo, ww.AcquireOptions{
-		Rev:     rev,
-		Purpose: purpose,
-	})
-	if err != nil {
-		return fmt.Errorf("acquire workspace: %w", err)
-	}
-	defer pool.Release(wsPath)
-
-	c := exec.Command(args[0], args[1:]...)
-	c.Dir = wsPath
-
-	// Use a PTY so interactive programs see a terminal.
-	ptmx, err := pty.Start(c)
-	if err != nil {
-		return fmt.Errorf("start command: %w", err)
-	}
-	defer ptmx.Close()
-
-	// Handle window size changes.
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGWINCH)
-	go func() {
-		for range ch {
-			_ = pty.InheritSize(os.Stdin, ptmx)
+	return withPool(func(pool *ww.Pool, h here) error {
+		rev, err := h.rev(execRev)
+		if err != nil {
+			return err
 		}
-	}()
-	// Set initial size.
-	_ = pty.InheritSize(os.Stdin, ptmx)
 
-	// Put stdin into raw mode so keystrokes pass through.
-	oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
-	if err == nil {
-		defer term.Restore(int(os.Stdin.Fd()), oldState)
-	}
-
-	// Copy stdin->pty and pty->stdout concurrently.
-	outDone := make(chan struct{})
-	go func() {
-		copyIO(ptmx, os.Stdin)
-	}()
-	go func() {
-		defer close(outDone)
-		copyIO(os.Stdout, ptmx)
-	}()
-
-	// Wait for the command to finish.
-	cmdErr := c.Wait()
-
-	// Wait for all output to be copied before returning.
-	<-outDone
-
-	// Stop relaying signals.
-	signal.Stop(ch)
-	close(ch)
-
-	if cmdErr != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](cmdErr); ok {
-			return exitError{code: exitErr.ExitCode()}
+		purpose := execPurpose
+		if purpose == "" {
+			purpose = "exec: " + args[0]
 		}
-		return cmdErr
-	}
-	return nil
-}
 
-func copyIO(dst *os.File, src *os.File) (int64, error) {
-	buf := make([]byte, 32*1024)
-	var written int64
-	for {
-		n, readErr := src.Read(buf)
-		if n > 0 {
-			nw, writeErr := dst.Write(buf[:n])
-			written += int64(nw)
-			if writeErr != nil {
-				return written, writeErr
+		wsPath, err := pool.Acquire(h.Repo, ww.AcquireOptions{
+			Rev:     rev,
+			Purpose: purpose,
+		})
+		if err != nil {
+			return fmt.Errorf("acquire workspace: %w", err)
+		}
+		defer pool.Release(wsPath)
+
+		c := exec.Command(args[0], args[1:]...)
+		c.Dir = wsPath
+
+		// Use a PTY so interactive programs see a terminal.
+		ptmx, err := pty.Start(c)
+		if err != nil {
+			return fmt.Errorf("start command: %w", err)
+		}
+		defer ptmx.Close()
+
+		// Handle window size changes.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGWINCH)
+		go func() {
+			for range ch {
+				_ = pty.InheritSize(os.Stdin, ptmx)
 			}
+		}()
+		// Set initial size.
+		_ = pty.InheritSize(os.Stdin, ptmx)
+
+		// Put stdin into raw mode so keystrokes pass through.
+		oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
+		if err == nil {
+			defer term.Restore(int(os.Stdin.Fd()), oldState)
 		}
-		if readErr != nil {
-			return written, readErr
+
+		// Copy stdin->pty and pty->stdout concurrently.
+		outDone := make(chan struct{})
+		go func() {
+			_, _ = io.Copy(ptmx, os.Stdin)
+		}()
+		go func() {
+			defer close(outDone)
+			_, _ = io.Copy(os.Stdout, ptmx)
+		}()
+
+		// Wait for the command to finish.
+		cmdErr := c.Wait()
+
+		// Wait for all output to be copied before returning.
+		<-outDone
+
+		// Stop relaying signals.
+		signal.Stop(ch)
+		close(ch)
+
+		if cmdErr != nil {
+			if exitErr, ok := errors.AsType[*exec.ExitError](cmdErr); ok {
+				return exitError{code: exitErr.ExitCode()}
+			}
+			return cmdErr
 		}
-	}
+		return nil
+	})
 }
 
 func runDestroyAll(cmd *cobra.Command, args []string) error {
-	pool, err := openPool()
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
+	return withPool(func(pool *ww.Pool, h here) error {
+		// It would delete the workspace it runs in, along with every other
+		// session's, with no way back; asking for it from inside one is far more
+		// likely an agent's mistake than the operator's intent.
+		if h.Workspace != "" {
+			return fmt.Errorf("inside pool workspace %s, which destroy-all would delete; run it from the source repo, %s", h.Workspace, h.Repo)
+		}
 
-	h, err := locate(pool)
-	if err != nil {
-		return err
-	}
-	// It would delete the workspace it runs in, along with every other
-	// session's, with no way back; asking for it from inside one is far more
-	// likely an agent's mistake than the operator's intent.
-	if h.Workspace != "" {
-		return fmt.Errorf("inside pool workspace %s, which destroy-all would delete; run it from the source repo, %s", h.Workspace, h.Repo)
-	}
-
-	return pool.DestroyAll(h.Repo)
+		return pool.DestroyAll(h.Repo)
+	})
 }
 
 // exitError wraps an exit code for propagation through cobra.

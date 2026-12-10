@@ -242,7 +242,7 @@ func TestPool_Acquire_StepErrorIsThePhaseError(t *testing.T) {
 
 	t.Run("the phase's own", func(t *testing.T) {
 		repoPath, pool := setupPoolWithMain(t)
-		writeOnCreateHook(t, repoPath, "exit 1")
+		writeHook(t, repoPath, "on-create", "exit 1")
 		rec := &phaseRecorder{t: t}
 
 		_, err := pool.Acquire(repoPath, rec.options())

@@ -125,12 +125,23 @@ func runJJ(t *testing.T, dir string, args ...string) {
 	}
 }
 
+func openTempPool(t *testing.T, workspacesDir string) *ww.Pool {
+	t.Helper()
+	return openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+}
+
+func setupPool(t *testing.T) (string, *ww.Pool) {
+	t.Helper()
+	workspacesDir, _ := filepath.EvalSymlinks(t.TempDir())
+	return setupTestRepo(t), openTempPool(t, workspacesDir)
+}
+
 // setupPoolWithMain builds a repo whose main carries a file, so a change
 // parked below it has a tree that a rewrite can change — which is what jj's
 // staleness check keys on — plus a pool over fresh directories.
 func setupPoolWithMain(t *testing.T) (string, *ww.Pool) {
 	t.Helper()
-	repoPath := setupTestRepo(t)
+	repoPath, pool := setupPool(t)
 	if err := os.WriteFile(filepath.Join(repoPath, "f.txt"), []byte("hello\n"), 0644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
@@ -142,10 +153,7 @@ func setupPoolWithMain(t *testing.T) (string, *ww.Pool) {
 	if _, err := client.NewChange(repoPath, "@"); err != nil {
 		t.Fatalf("new change: %v", err)
 	}
-
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	return repoPath, openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+	return repoPath, pool
 }
 
 // requireStale asserts a workspace really is in the state the staleness tests
@@ -163,15 +171,7 @@ func acquireOptions() ww.AcquireOptions {
 }
 
 func TestPool_Acquire_CreatesNewWorkspace(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	wsPath, err := pool.Acquire(repoPath, acquireOptions())
 	if err != nil {
@@ -226,15 +226,7 @@ func TestPool_RepoSlug(t *testing.T) {
 }
 
 func TestPool_Acquire_RequiresPurpose(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	_, err := pool.Acquire(repoPath, ww.AcquireOptions{Purpose: ""})
 	if err == nil {
@@ -243,15 +235,7 @@ func TestPool_Acquire_RequiresPurpose(t *testing.T) {
 }
 
 func TestPool_Acquire_RejectsMultilinePurpose(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	_, err := pool.Acquire(repoPath, ww.AcquireOptions{Purpose: "line 1\nline 2"})
 	if err == nil {
@@ -260,16 +244,8 @@ func TestPool_Acquire_RejectsMultilinePurpose(t *testing.T) {
 }
 
 func TestPool_Acquire_MissingChangeIDFallsBackToMain(t *testing.T) {
-	repoPath := setupTestRepo(t)
+	repoPath, pool := setupPool(t)
 	ensureMainBookmark(t, repoPath)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
 
 	wsPath, err := pool.Acquire(repoPath, ww.AcquireOptions{
 		Purpose: "test purpose",
@@ -312,10 +288,8 @@ func TestPool_Acquire_MissingChangeIDFallsBackToMain(t *testing.T) {
 // change_id(...), which is how the CLI hands on a --rev it pinned inside a
 // workspace — is meant exactly, and a missing one is an error.
 func TestPool_Acquire_MissingChangeIDRevsetDoesNotFallBack(t *testing.T) {
-	repoPath := setupTestRepo(t)
+	repoPath, pool := setupPool(t)
 	ensureMainBookmark(t, repoPath)
-	workspacesDir, _ := filepath.EvalSymlinks(t.TempDir())
-	pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
 
 	if _, err := pool.Acquire(repoPath, ww.AcquireOptions{
 		Purpose: "test purpose",
@@ -334,15 +308,7 @@ func TestPool_Acquire_MissingChangeIDRevsetDoesNotFallBack(t *testing.T) {
 }
 
 func TestPool_Acquire_ReusesAvailableWorkspace(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	// Claim and release a workspace
 	wsPath1, err := pool.Acquire(repoPath, acquireOptions())
@@ -387,9 +353,7 @@ func TestPool_Acquire_ReusesAvailableWorkspace(t *testing.T) {
 // own, and Since follows whichever the workspace is in now.
 func TestPool_Acquire_KeepsCreationTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		repoPath := setupTestRepo(t)
-		workspacesDir, _ := filepath.EvalSymlinks(t.TempDir())
-		pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+		repoPath, pool := setupPool(t)
 
 		only := func() ww.Info {
 			t.Helper()
@@ -442,16 +406,8 @@ func TestPool_Acquire_KeepsCreationTime(t *testing.T) {
 }
 
 func TestPool_Acquire_ImmutableRevisionCreatesNewChange(t *testing.T) {
-	repoPath := setupTestRepo(t)
+	repoPath, pool := setupPool(t)
 	ensureMainBookmark(t, repoPath)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
 
 	message := "staging for todo test"
 	wsPath, err := pool.Acquire(repoPath, ww.AcquireOptions{
@@ -505,10 +461,7 @@ func TestPool_Acquire_RevAtResolvesInSourceRepo(t *testing.T) {
 	// Test that --rev=@ resolves the @ symbol in the source repo, not the workspace.
 	// This is important because workspaces start with their own @ at root, but when
 	// the user requests @ they mean the source repo's current revision.
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
+	repoPath, pool := setupPool(t)
 
 	client := jj.New()
 
@@ -525,11 +478,6 @@ func TestPool_Acquire_RevAtResolvesInSourceRepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get source @ change id: %v", err)
 	}
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
 
 	// Acquire with --rev=@ (the default)
 	wsPath, err := pool.Acquire(repoPath, ww.AcquireOptions{
@@ -556,15 +504,7 @@ func TestPool_Acquire_RevAtResolvesInSourceRepo(t *testing.T) {
 }
 
 func TestPool_Acquire_CreatesMultipleWorkspaces(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	// Claim two workspaces without releasing
 	wsPath1, err := pool.Acquire(repoPath, acquireOptions())
@@ -607,15 +547,7 @@ func TestPool_Acquire_CreatesMultipleWorkspaces(t *testing.T) {
 }
 
 func TestPool_Release(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	wsPath, err := pool.Acquire(repoPath, acquireOptions())
 	if err != nil {
@@ -637,15 +569,7 @@ func TestPool_Release(t *testing.T) {
 }
 
 func TestPool_Release_RemovesGitignoredFiles(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	wsPath, err := pool.Acquire(repoPath, acquireOptions())
 	if err != nil {
@@ -685,15 +609,7 @@ func TestPool_Release_RemovesGitignoredFiles(t *testing.T) {
 }
 
 func TestPool_List(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	// Initially empty
 	list, err := pool.List(repoPath)
@@ -738,15 +654,7 @@ func TestPool_List(t *testing.T) {
 }
 
 func TestPool_List_SortsByStatusThenName(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	wsPath1, err := pool.Acquire(repoPath, acquireOptions())
 	if err != nil {
@@ -860,15 +768,7 @@ func TestRepoRootFromPath_NotARepo(t *testing.T) {
 }
 
 func TestPool_DestroyAll(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	// Acquire two workspaces
 	wsPath1, err := pool.Acquire(repoPath, acquireOptions())
@@ -913,15 +813,7 @@ func TestPool_DestroyAll(t *testing.T) {
 }
 
 func TestPool_DestroyAll_NoWorkspaces(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 
 	// Destroy all when there are no workspaces should not error
 	if err := pool.DestroyAll(repoPath); err != nil {
@@ -952,7 +844,7 @@ func TestPool_Locate(t *testing.T) {
 	for kind, workspacesDir := range workspacesDirs(t) {
 		t.Run(kind, func(t *testing.T) {
 			repoPath := setupTestRepo(t)
-			pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+			pool := openTempPool(t, workspacesDir)
 
 			wsPath, err := pool.Acquire(repoPath, acquireOptions())
 			if err != nil {
@@ -990,7 +882,7 @@ func TestPool_Locate(t *testing.T) {
 }
 
 func TestPool_Locate_NotARepo(t *testing.T) {
-	pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: t.TempDir()})
+	pool := openTempPool(t, t.TempDir())
 
 	_, err := pool.Locate(t.TempDir())
 	if !errors.Is(err, ww.ErrWorkspaceRootNotFound) {
@@ -1006,7 +898,7 @@ func TestPool_Locate_UnrecordedWorkspaceSlot(t *testing.T) {
 	for kind, workspacesDir := range workspacesDirs(t) {
 		t.Run(kind, func(t *testing.T) {
 			repoPath := setupTestRepo(t)
-			pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+			pool := openTempPool(t, workspacesDir)
 
 			orphan := filepath.Join(workspacesDir, "some-repo", "ws-009")
 			if err := os.MkdirAll(orphan, 0755); err != nil {
@@ -1049,7 +941,7 @@ func TestPool_RefusesAWorkspaceAsASourceRepo(t *testing.T) {
 	for kind, workspacesDir := range workspacesDirs(t) {
 		t.Run(kind, func(t *testing.T) {
 			repoPath := setupTestRepo(t)
-			pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+			pool := openTempPool(t, workspacesDir)
 
 			wsPath, err := pool.Acquire(repoPath, acquireOptions())
 			if err != nil {
@@ -1083,12 +975,12 @@ func TestPool_RefusesAWorkspaceAsASourceRepo(t *testing.T) {
 	}
 }
 
-// writeOnCreateHook writes a project ww.toml at repoPath whose on-create
-// script is the given shell body. A TOML multi-line literal string is used so
-// the body needs no escaping.
-func writeOnCreateHook(t *testing.T, repoPath, body string) {
+// writeHook writes a project ww.toml at repoPath defining the named hook
+// (on-create or on-release) with the given shell body. A TOML multi-line
+// literal string is used so the body needs no escaping.
+func writeHook(t *testing.T, repoPath, event, body string) {
 	t.Helper()
-	cfg := "[workspace]\non-create = '''\n" + body + "\n'''\n"
+	cfg := "[workspace]\n" + event + " = '''\n" + body + "\n'''\n"
 	if err := os.WriteFile(filepath.Join(repoPath, "ww.toml"), []byte(cfg), 0644); err != nil {
 		t.Fatalf("write ww.toml: %v", err)
 	}
@@ -1100,19 +992,12 @@ func writeOnCreateHook(t *testing.T, repoPath, body string) {
 // already-provisioned workspace, not only on first creation. A workspace that
 // silently skipped the hook would serve stale decrypted secrets.
 func TestPool_Acquire_RunsOnCreateHookOnEveryAcquire(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
+	repoPath, pool := setupPool(t)
 
 	// The marker lives outside the workspace: release deletes untracked files.
 	marker := filepath.Join(t.TempDir(), "runs")
 	t.Setenv("WW_TEST_MARKER", marker)
-	writeOnCreateHook(t, repoPath, `printf '%s\n' "$PWD" >> "$WW_TEST_MARKER"`)
-
-	pool := openPool(t, ww.Options{
-		StateDir:      t.TempDir(),
-		WorkspacesDir: workspacesDir,
-	})
+	writeHook(t, repoPath, "on-create", `printf '%s\n' "$PWD" >> "$WW_TEST_MARKER"`)
 
 	wsPath, err := pool.Acquire(repoPath, acquireOptions())
 	if err != nil {
@@ -1152,16 +1037,8 @@ func TestPool_Acquire_RunsOnCreateHookOnEveryAcquire(t *testing.T) {
 // acquire and returns the workspace to the pool. Handing back a workspace whose
 // setup failed is how an agent would end up with stale or missing credentials.
 func TestPool_Acquire_OnCreateHookFailureIsFatal(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-
-	writeOnCreateHook(t, repoPath, "exit 1")
-
-	pool := openPool(t, ww.Options{
-		StateDir:      t.TempDir(),
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
+	writeHook(t, repoPath, "on-create", "exit 1")
 
 	if _, err := pool.Acquire(repoPath, acquireOptions()); err == nil {
 		t.Fatal("expected acquire to fail when the on-create hook exits non-zero")
@@ -1184,18 +1061,11 @@ func TestPool_Acquire_OnCreateHookFailureIsFatal(t *testing.T) {
 // TestPool_Acquire_SkipHooksSkipsOnCreate documents that SkipHooks callers opt
 // out of per-workspace setup entirely.
 func TestPool_Acquire_SkipHooksSkipsOnCreate(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
+	repoPath, pool := setupPool(t)
 
 	marker := filepath.Join(t.TempDir(), "runs")
 	t.Setenv("WW_TEST_MARKER", marker)
-	writeOnCreateHook(t, repoPath, `printf 'ran\n' >> "$WW_TEST_MARKER"`)
-
-	pool := openPool(t, ww.Options{
-		StateDir:      t.TempDir(),
-		WorkspacesDir: workspacesDir,
-	})
+	writeHook(t, repoPath, "on-create", `printf 'ran\n' >> "$WW_TEST_MARKER"`)
 
 	opts := acquireOptions()
 	opts.SkipHooks = true
@@ -1212,34 +1082,17 @@ func TestPool_Acquire_SkipHooksSkipsOnCreate(t *testing.T) {
 	}
 }
 
-// writeOnReleaseHook writes a project ww.toml at repoPath whose on-release
-// script is the given shell body.
-func writeOnReleaseHook(t *testing.T, repoPath, body string) {
-	t.Helper()
-	cfg := "[workspace]\non-release = '''\n" + body + "\n'''\n"
-	if err := os.WriteFile(filepath.Join(repoPath, "ww.toml"), []byte(cfg), 0644); err != nil {
-		t.Fatalf("write ww.toml: %v", err)
-	}
-}
-
 // The on-release hook runs in the workspace on every release, before ww
 // cleans it: it sees what the session left there, untracked files included,
 // which is how the repo's own hook finds the build output a session made
 // outside the workspace.
 func TestPool_Release_RunsOnReleaseHookBeforeCleaning(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
+	repoPath, pool := setupPool(t)
 
 	// The marker lives outside the workspace: release deletes untracked files.
 	marker := filepath.Join(t.TempDir(), "runs")
 	t.Setenv("WW_TEST_MARKER", marker)
-	writeOnReleaseHook(t, repoPath, `printf '%s %s\n' "$PWD" "$(cat left-behind 2>/dev/null || echo cleaned)" >> "$WW_TEST_MARKER"`)
-
-	pool := openPool(t, ww.Options{
-		StateDir:      t.TempDir(),
-		WorkspacesDir: workspacesDir,
-	})
+	writeHook(t, repoPath, "on-release", `printf '%s %s\n' "$PWD" "$(cat left-behind 2>/dev/null || echo cleaned)" >> "$WW_TEST_MARKER"`)
 
 	for range 2 {
 		wsPath, err := pool.Acquire(repoPath, acquireOptions())
@@ -1284,20 +1137,13 @@ func TestPool_Release_RunsOnReleaseHookBeforeCleaning(t *testing.T) {
 // an acquire, and the workspace stays held rather than going back to the pool
 // with whatever the hook was to clear still in place.
 func TestPool_Release_OnReleaseHookFailureIsFatal(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-
-	pool := openPool(t, ww.Options{
-		StateDir:      t.TempDir(),
-		WorkspacesDir: workspacesDir,
-	})
+	repoPath, pool := setupPool(t)
 	wsPath, err := pool.Acquire(repoPath, acquireOptions())
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
 
-	writeOnReleaseHook(t, repoPath, "exit 1")
+	writeHook(t, repoPath, "on-release", "exit 1")
 	if err := pool.Release(wsPath); err == nil {
 		t.Fatal("expected release to fail when the on-release hook exits non-zero")
 	} else if !strings.Contains(err.Error(), "on-release script") {
@@ -1312,7 +1158,7 @@ func TestPool_Release_OnReleaseHookFailureIsFatal(t *testing.T) {
 	}
 
 	// Once the hook succeeds, the release goes through.
-	writeOnReleaseHook(t, repoPath, "true")
+	writeHook(t, repoPath, "on-release", "true")
 	if err := pool.Release(wsPath); err != nil {
 		t.Fatalf("release: %v", err)
 	}
@@ -1525,12 +1371,8 @@ func TestPool_Release_StaleAlreadyDivergentNamesOnlyWhatItRecovered(t *testing.T
 // retires a workspace from the pool under a purpose that never ran, and
 // nothing ever cleans it up.
 func TestPool_Acquire_ReturnsWorkspaceWhenNewChangeFails(t *testing.T) {
-	repoPath := setupTestRepo(t)
+	repoPath, pool := setupPool(t)
 	ensureMainBookmark(t, repoPath)
-
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
 
 	if _, err := pool.Acquire(repoPath, ww.AcquireOptions{
 		Rev:     "no-such-rev",
@@ -1556,7 +1398,7 @@ func TestPool_Acquire_ReturnsWorkspaceWhenNewChangeFails(t *testing.T) {
 // leak here drains the pool a workspace at a time and manufactures new ones
 // forever.
 func TestPool_Acquire_ReturnsWorkspaceWhenConfigFails(t *testing.T) {
-	repoPath := setupTestRepo(t)
+	repoPath, pool := setupPool(t)
 	ensureMainBookmark(t, repoPath)
 	// config.Load rejects a repo carrying both config locations.
 	if err := os.WriteFile(filepath.Join(repoPath, "ww.toml"), []byte("[workspace]\n"), 0644); err != nil {
@@ -1568,10 +1410,6 @@ func TestPool_Acquire_ReturnsWorkspaceWhenConfigFails(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoPath, ".ww", "config.toml"), []byte("[workspace]\n"), 0644); err != nil {
 		t.Fatalf("write .ww/config.toml: %v", err)
 	}
-
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
 
 	if _, err := pool.Acquire(repoPath, acquireOptions()); err == nil {
 		t.Fatal("expected acquire to fail on an unloadable config")
@@ -1601,7 +1439,7 @@ func TestPool_SetPurpose(t *testing.T) {
 	repoPath := setupTestRepo(t)
 	workspacesDir := t.TempDir()
 	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	pool := openPool(t, ww.Options{StateDir: t.TempDir(), WorkspacesDir: workspacesDir})
+	pool := openTempPool(t, workspacesDir)
 
 	wsPath, err := pool.Acquire(repoPath, ww.AcquireOptions{Purpose: "preparing"})
 	if err != nil {

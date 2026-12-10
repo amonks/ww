@@ -11,7 +11,7 @@ import (
 
 func openTestDB(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	store, err := Open(path, OpenOptions{})
+	store, err := Open(path)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
