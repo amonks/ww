@@ -122,3 +122,60 @@ func TestGetOrCreateRepoName_RefusesAPoolWorkspace(t *testing.T) {
 		t.Fatalf("GetOrCreateRepoName(/other/ws-001): %v", err)
 	}
 }
+
+func TestWorkspaceAt_ReturnsStoredPath(t *testing.T) {
+	recorded, resolved := symlinkedPool(t)
+	db := openTestDB(t, filepath.Join(t.TempDir(), "state.db"))
+	exec(t, db, "INSERT INTO repos (name, source_path) VALUES ('src', '/src')")
+	addWorkspace(t, db, "src", "ws-001", recorded)
+
+	for _, query := range []string{recorded, recorded + string(filepath.Separator), resolved, resolved + string(filepath.Separator)} {
+		name, storedPath, sourcePath, found, err := WorkspaceAt(db, query)
+		if err != nil || !found {
+			t.Fatalf("WorkspaceAt(%q): got found=%v err=%v", query, found, err)
+		}
+		if name != "ws-001" || storedPath != recorded || sourcePath != "/src" {
+			t.Errorf("WorkspaceAt(%q) = (%q, %q, %q), want (ws-001, %q, /src)", query, name, storedPath, sourcePath, recorded)
+		}
+	}
+}
+
+func TestWorkspaceAt_SymlinkBeforeDotDot(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	ws1 := filepath.Join(base, "src", "ws-001")
+	ws2 := filepath.Join(base, "src", "ws-002")
+	ws2Sub := filepath.Join(ws2, "sub")
+	if err := os.MkdirAll(ws1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws2Sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ws2Sub, filepath.Join(ws1, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	db := openTestDB(t, filepath.Join(t.TempDir(), "state.db"))
+	exec(t, db, "INSERT INTO repos (name, source_path) VALUES ('src', '/src')")
+	addWorkspace(t, db, "src", "ws-001", ws1)
+	addWorkspace(t, db, "src", "ws-002", ws2)
+
+	// ws-001/link/.. follows link -> ws-002/sub before applying .., landing on ws-002.
+	viaLink := ws1 + string(filepath.Separator) + "link" + string(filepath.Separator) + ".."
+	name, storedPath, _, found, err := WorkspaceAt(db, viaLink)
+	if err != nil || !found {
+		t.Fatalf("WorkspaceAt(%q): found=%v err=%v", viaLink, found, err)
+	}
+	if name != "ws-002" || storedPath != ws2 {
+		t.Errorf("WorkspaceAt(%q) = (%q, %q), want (ws-002, %q)", viaLink, name, storedPath, ws2)
+	}
+
+	// ws-001/missing/.. must fail instead of lexically collapsing to ws-001.
+	viaMissing := ws1 + string(filepath.Separator) + "missing" + string(filepath.Separator) + ".."
+	if name, _, _, found, err := WorkspaceAt(db, viaMissing); err == nil || found {
+		t.Errorf("WorkspaceAt(%q) = (name=%q, found=%v, err=%v), want error and found=false", viaMissing, name, found, err)
+	}
+}

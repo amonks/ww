@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 )
 
 func main() {
+	rootCmd.SetArgs(normalizeArgs(os.Args[1:]))
 	if err := rootCmd.Execute(); err != nil {
 		if exitErr, ok := errors.AsType[interface {
 			error
@@ -34,12 +36,14 @@ func main() {
 }
 
 var rootCmd = &cobra.Command{
-	Use:   "ww",
-	Short: "Workspace pool management for jujutsu repositories",
+	Use:          "ww",
+	Short:        "Workspace pool management for jujutsu repositories",
+	SilenceUsage: true,
 }
 
 // Flag variables.
 var (
+	repoFlag       string
 	acquireRev     string
 	acquirePurpose string
 	execRev        string
@@ -48,6 +52,115 @@ var (
 	listAll        bool
 )
 
+// longFlags lists every long flag accepted by ww and its subcommands, mapped
+// to whether it consumes the following argument when given without "=".
+var longFlags = map[string]bool{
+	"help":    false,
+	"repo":    true,
+	"rev":     true,
+	"purpose": true,
+	"json":    false,
+	"all":     false,
+}
+
+// shortValueFlags lists single-letter flags that consume the following
+// argument when given without "=".
+var shortValueFlags = map[string]bool{
+	"-C": true,
+}
+
+// normalizeArgs rewrites single-dash long flags (such as -purpose, -rev,
+// -json, -all, -help, -repo) to standard double-dash form for pflag/cobra.
+//
+// Rewriting stops at "--", skips flag values so a value that looks like a flag
+// is never altered, and stops at the command argument of "exec" so flags
+// intended for the child command are left untouched.
+func normalizeArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	var subcmd string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if subcmd == "exec" && (!strings.HasPrefix(arg, "-") || arg == "-") {
+			out = append(out, args[i:]...)
+			break
+		}
+		if shortValueFlags[arg] {
+			out = append(out, arg)
+			if i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			name, _, hasEq := strings.Cut(arg[2:], "=")
+			out = append(out, arg)
+			if !hasEq && longFlags[name] && i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 2 {
+			name, _, hasEq := strings.Cut(arg[1:], "=")
+			if takesValue, ok := longFlags[name]; ok {
+				out = append(out, "-"+arg)
+				if !hasEq && takesValue && i+1 < len(args) {
+					i++
+					out = append(out, args[i])
+				}
+				continue
+			}
+		}
+		if subcmd == "" && (!strings.HasPrefix(arg, "-") || arg == "-") {
+			subcmd = arg
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
+// isPathArg reports whether a release argument looks like a filesystem path
+// rather than a workspace name.
+func isPathArg(arg string) bool {
+	return filepath.IsAbs(arg) ||
+		strings.ContainsRune(arg, os.PathSeparator) ||
+		strings.ContainsRune(arg, '/') ||
+		arg == "." ||
+		arg == ".."
+}
+
+// resolveRealPath resolves symlinks and relative segments in p without
+// lexically collapsing ".." first. Unlike calling filepath.Abs before
+// filepath.EvalSymlinks, "ws-001/link/.." follows "link" before applying ".."
+// and "ws-001/missing/.." fails instead of collapsing to "ws-001".
+func resolveRealPath(p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("path is empty")
+	}
+	raw := p
+	if !filepath.IsAbs(raw) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		realCwd, err := filepath.EvalSymlinks(cwd)
+		if err != nil {
+			return "", err
+		}
+		raw = realCwd + string(os.PathSeparator) + raw
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(resolved)
+}
+
 var acquireCmd = &cobra.Command{
 	Use:   "acquire",
 	Short: "Acquire an available workspace or create a new one",
@@ -55,9 +168,16 @@ var acquireCmd = &cobra.Command{
 }
 
 var releaseCmd = &cobra.Command{
-	Use:   "release [name...]",
+	Use:   "release [name-or-path...]",
 	Short: "Release one or more acquired workspaces back to the pool",
-	RunE:  runRelease,
+	Long: `Release one or more acquired workspaces back to the pool.
+
+Arguments may be workspace names (such as ws-001, resolved within the current
+or --repo repository) or paths to a workspace or a subdirectory inside one
+(such as /path/to/ws-001 or ./ws-001/sub, which work from any directory, even
+outside a repository). With no arguments, releases the pool workspace
+containing the current or --repo directory.`,
+	RunE: runRelease,
 }
 
 var listCmd = &cobra.Command{
@@ -67,11 +187,10 @@ var listCmd = &cobra.Command{
 }
 
 var execCmd = &cobra.Command{
-	Use:          "exec [flags] -- <command> [args...]",
-	Short:        "Run a command in an acquired workspace",
-	Args:         cobra.MinimumNArgs(1),
-	SilenceUsage: true,
-	RunE:         runExec,
+	Use:   "exec [flags] [--] <command> [args...]",
+	Short: "Run a command in an acquired workspace",
+	Args:  cobra.MinimumNArgs(1),
+	RunE:  runExec,
 }
 
 var destroyAllCmd = &cobra.Command{
@@ -83,33 +202,49 @@ var destroyAllCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(acquireCmd, releaseCmd, listCmd, execCmd, destroyAllCmd)
 
+	rootCmd.PersistentFlags().StringVarP(&repoFlag, "repo", "C", "", "Repository or workspace directory (default: current directory)")
 	acquireCmd.Flags().StringVar(&acquireRev, "rev", "@", "Revision to base the new change on")
 	acquireCmd.Flags().StringVar(&acquirePurpose, "purpose", "", "Purpose for acquiring the workspace")
+	execCmd.Flags().SetInterspersed(false)
 	execCmd.Flags().StringVar(&execRev, "rev", "@", "Revision to base the new change on")
 	execCmd.Flags().StringVar(&execPurpose, "purpose", "", "Purpose for acquiring the workspace (defaults to \"exec: <command>\")")
 	listCmd.Flags().BoolVar(&listJSON, "json", false, "Output as JSON")
 	listCmd.Flags().BoolVar(&listAll, "all", false, "Show all workspaces including non-active ones")
 }
 
-// here is where the current directory sits relative to the pool.
+// here is where the target directory sits relative to the pool.
 type here struct {
 	ww.Location
 	dir string
 }
 
-// locate resolves the current directory against the pool. Every command keys
-// the pool on the source repo, which inside a pool workspace is the repo the
-// workspace came from, not the workspace jj reports as its root.
+// locate resolves the target directory (--repo / -C, or the current working
+// directory) against the pool. Every command keys the pool on the source repo,
+// which inside a pool workspace is the repo the workspace came from, not the
+// workspace jj reports as its root.
 func locate(pool *ww.Pool) (here, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return here{}, fmt.Errorf("get working directory: %w", err)
+	dir := repoFlag
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return here{}, fmt.Errorf("get working directory: %w", err)
+		}
+	} else {
+		var err error
+		dir, err = resolveRealPath(dir)
+		if err != nil {
+			return here{}, fmt.Errorf("resolve --repo %s: %w", repoFlag, err)
+		}
 	}
-	loc, err := pool.Locate(cwd)
+	loc, err := pool.Locate(dir)
 	if err != nil {
+		if repoFlag == "" && errors.Is(err, ww.ErrWorkspaceRootNotFound) {
+			return here{}, fmt.Errorf("%w (use --repo/-C to target a repository)", err)
+		}
 		return here{}, err
 	}
-	return here{Location: loc, dir: cwd}, nil
+	return here{Location: loc, dir: dir}, nil
 }
 
 func withPool(fn func(pool *ww.Pool, h here) error) error {
@@ -131,21 +266,40 @@ func withPool(fn func(pool *ww.Pool, h here) error) error {
 // Acquire resolves a revision in the source repo, where @ is the source
 // repo's working copy. Typed inside a pool workspace, @ means that
 // workspace's working copy, as it does to jj there, so the revset is resolved
-// here first and passed on as the change it names. exactly() turns a revset
-// naming several revisions into an error rather than a merge.
+// here first and passed on as change_id(<id>), keeping mutable changes pinned
+// across rewrites and out of Acquire's bare-change-ID fallback. exactly()
+// turns a revset naming several revisions into an error rather than a merge.
 //
-// The change goes on as change_id(<id>) rather than the bare ID: Acquire
-// answers a bare change ID it cannot find by building on the source repo's @
-// instead, and a change pinned here that vanished before the acquire — say,
-// an empty working copy abandoned by a concurrent operation — should fail,
-// not quietly become the meaning of @ this exists to avoid.
+// Revisions that do not reference @ (such as trunk() or main) are resolved
+// with --ignore-working-copy via ResolveChangeID, so a stale working copy does
+// not block them and no working-copy snapshot is taken. Revisions that do
+// reference @ snapshot the working copy via ChangeIDAt; if the working copy is
+// stale, the error adds a shell-safe hint naming a non-@ alternative.
 func (h here) rev(rev string) (string, error) {
-	if h.Workspace == "" {
-		return rev, nil
+	if !ww.RevReferencesWorkingCopy(rev) {
+		if h.Workspace == "" {
+			return rev, nil
+		}
+		id, err := jj.New().ResolveChangeID(h.dir, rev)
+		if err != nil {
+			return "", fmt.Errorf("resolve --rev %s in workspace %s: %w", rev, h.Workspace, err)
+		}
+		return "change_id(" + id + ")", nil
 	}
+
 	id, err := jj.New().ChangeIDAt(h.dir, "exactly("+rev+", 1)")
 	if err != nil {
-		return "", fmt.Errorf("resolve --rev %s in workspace %s: %w", rev, h.Workspace, err)
+		where := h.dir
+		if h.Workspace != "" {
+			where = "workspace " + h.Workspace
+		}
+		if jj.IsStaleWorkingCopy(err) {
+			if repoFlag != "" {
+				return "", fmt.Errorf("working copy at %s is stale; pass a --rev that doesn't reference @ (such as --rev 'trunk()'): %w", h.dir, err)
+			}
+			return "", fmt.Errorf("working copy is stale; pass a --rev that doesn't reference @ (such as --rev 'trunk()'): %w", err)
+		}
+		return "", fmt.Errorf("resolve --rev %s in %s: %w", rev, where, err)
 	}
 	return "change_id(" + id + ")", nil
 }
@@ -174,23 +328,77 @@ func runAcquire(cmd *cobra.Command, args []string) error {
 }
 
 func runRelease(cmd *cobra.Command, args []string) error {
-	return withPool(func(pool *ww.Pool, h here) error {
-		// With no names, release the workspace the current directory is in.
-		if len(args) == 0 {
-			if h.Workspace == "" {
-				return fmt.Errorf("%s is not inside a pool workspace; name the workspaces to release", h.dir)
-			}
-			args = []string{h.Workspace}
-		}
+	pool, err := ww.Open()
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
 
-		for _, wsName := range args {
-			if err := pool.ReleaseByName(h.Repo, wsName); err != nil {
+	var (
+		located here
+		hasLoc  bool
+	)
+	getLoc := func() (here, error) {
+		if !hasLoc {
+			var err error
+			located, err = locate(pool)
+			if err != nil {
+				return here{}, err
+			}
+			hasLoc = true
+		}
+		return located, nil
+	}
+
+	// With no arguments, release the workspace the target directory is in.
+	if len(args) == 0 {
+		h, err := getLoc()
+		if err != nil {
+			return err
+		}
+		if h.Workspace == "" {
+			return fmt.Errorf("%s is not inside a pool workspace; name the workspaces to release", h.dir)
+		}
+		if err := pool.ReleaseByName(h.Repo, h.Workspace); err != nil {
+			return err
+		}
+		fmt.Printf("released workspace %s\n", h.Workspace)
+		return nil
+	}
+
+	for _, arg := range args {
+		if isPathArg(arg) {
+			resolved, err := resolveRealPath(arg)
+			if err != nil {
+				return fmt.Errorf("resolve path %s: %w", arg, err)
+			}
+			loc, err := pool.Locate(resolved)
+			if err != nil {
+				if errors.Is(err, ww.ErrWorkspaceRootNotFound) {
+					return fmt.Errorf("workspace not found: %s", arg)
+				}
 				return err
 			}
-			fmt.Printf("released workspace %s\n", wsName)
+			if loc.Workspace == "" {
+				return fmt.Errorf("workspace not found: %s is not inside a pool workspace", arg)
+			}
+			if err := pool.ReleaseByName(loc.Repo, loc.Workspace); err != nil {
+				return err
+			}
+			fmt.Printf("released workspace %s\n", loc.Workspace)
+			continue
 		}
-		return nil
-	})
+
+		h, err := getLoc()
+		if err != nil {
+			return err
+		}
+		if err := pool.ReleaseByName(h.Repo, arg); err != nil {
+			return err
+		}
+		fmt.Printf("released workspace %s\n", arg)
+	}
+	return nil
 }
 
 func runList(cmd *cobra.Command, args []string) error {
@@ -317,6 +525,18 @@ func runDestroyAll(cmd *cobra.Command, args []string) error {
 		// likely an agent's mistake than the operator's intent.
 		if h.Workspace != "" {
 			return fmt.Errorf("inside pool workspace %s, which destroy-all would delete; run it from the source repo, %s", h.Workspace, h.Repo)
+		}
+		// Check the caller's actual working directory even when --repo / -C
+		// points elsewhere, so -C cannot bypass the guard from inside a
+		// pool workspace.
+		if repoFlag != "" {
+			cwd, err := os.Getwd()
+			if err != nil {
+				return fmt.Errorf("get working directory: %w", err)
+			}
+			if cwdLoc, err := pool.Locate(cwd); err == nil && cwdLoc.Workspace != "" {
+				return fmt.Errorf("inside pool workspace %s, which destroy-all would delete; run it from the source repo, %s", cwdLoc.Workspace, h.Repo)
+			}
 		}
 
 		return pool.DestroyAll(h.Repo)

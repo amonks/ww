@@ -71,14 +71,17 @@ func GetOrCreateRepoName(db *sql.DB, sourcePath string) (string, error) {
 		return "", fmt.Errorf("get repo name: db is nil")
 	}
 
-	normalizedPath := normalizeRepoPath(sourcePath)
+	normalizedPath, err := normalizeRepoPath(sourcePath)
+	if err != nil {
+		return "", fmt.Errorf("get repo name: resolve %s: %w", sourcePath, err)
+	}
 
 	tx, err := db.Begin()
 	if err != nil {
 		return "", fmt.Errorf("get repo name: begin: %w", err)
 	}
 
-	_, _, isWorkspace, err := workspaceAt(tx, normalizedPath)
+	_, _, _, isWorkspace, err := workspaceAt(tx, normalizedPath)
 	if err != nil {
 		_ = tx.Rollback()
 		return "", fmt.Errorf("get repo name: %w", err)
@@ -131,17 +134,17 @@ func GetOrCreateRepoName(db *sql.DB, sourcePath string) (string, error) {
 	return name, nil
 }
 
-// WorkspaceAt returns the name of the pool workspace at wsPath and the source
-// repo it was created from. found is false when no workspace is recorded there.
-func WorkspaceAt(db *sql.DB, wsPath string) (name, sourcePath string, found bool, err error) {
+// WorkspaceAt returns the name, stored path, and source repo of the pool
+// workspace at wsPath. found is false when no workspace is recorded there.
+func WorkspaceAt(db *sql.DB, wsPath string) (name, storedPath, sourcePath string, found bool, err error) {
 	if db == nil {
-		return "", "", false, fmt.Errorf("workspace at: db is nil")
+		return "", "", "", false, fmt.Errorf("workspace at: db is nil")
 	}
-	name, sourcePath, found, err = workspaceAt(db, wsPath)
+	name, storedPath, sourcePath, found, err = workspaceAt(db, wsPath)
 	if err == nil && found && sourcePath == "" {
 		err = ErrRepoPathNotFound
 	}
-	return name, sourcePath, found, err
+	return name, storedPath, sourcePath, found, err
 }
 
 // workspaceAt finds the pool workspace at dir, comparing paths with symlinks
@@ -154,28 +157,36 @@ func WorkspaceAt(db *sql.DB, wsPath string) (name, sourcePath string, found bool
 // /home is a link to /usr/home. A workspace's directory is named for the
 // workspace, which narrows the candidates to the rows of that name.
 //
-// Locating a path and refusing it as a source repo both go through here, so
-// anything the refusal turns away, Locate resolves to its repo.
-func workspaceAt(q queryer, dir string) (name, sourcePath string, found bool, err error) {
-	dir = normalizeRepoPath(dir)
+// Locating a path, releasing by path, and refusing it as a source repo all go
+// through here, so anything the refusal turns away, Locate and Release resolve
+// to the recorded workspace.
+func workspaceAt(q queryer, dir string) (name, storedPath, sourcePath string, found bool, err error) {
+	dir, err = normalizeRepoPath(dir)
+	if err != nil {
+		return "", "", "", false, fmt.Errorf("resolve workspace path: %w", err)
+	}
 	rows, err := q.Query(`SELECT workspaces.name, workspaces.path, COALESCE(repos.source_path, '')
 FROM workspaces
 LEFT JOIN repos ON repos.name = workspaces.repo
 WHERE workspaces.name = ?;`, filepath.Base(dir))
 	if err != nil {
-		return "", "", false, fmt.Errorf("find workspaces named %s: %w", filepath.Base(dir), err)
+		return "", "", "", false, fmt.Errorf("find workspaces named %s: %w", filepath.Base(dir), err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var path string
 		if err := rows.Scan(&name, &path, &sourcePath); err != nil {
-			return "", "", false, fmt.Errorf("find workspaces named %s: %w", filepath.Base(dir), err)
+			return "", "", "", false, fmt.Errorf("find workspaces named %s: %w", filepath.Base(dir), err)
 		}
-		if normalizeRepoPath(path) == dir {
-			return name, sourcePath, true, nil
+		normPath, err := normalizeRepoPath(path)
+		if err != nil {
+			continue
+		}
+		if normPath == dir {
+			return name, path, sourcePath, true, nil
 		}
 	}
-	return "", "", false, rows.Err()
+	return "", "", "", false, rows.Err()
 }
 
 // pruneWorkspaceRepos deletes every repos row registered with one of the
@@ -215,7 +226,7 @@ WHERE NOT EXISTS (SELECT 1 FROM workspaces WHERE workspaces.repo = repos.name);`
 	}
 
 	for _, r := range candidates {
-		_, _, isWorkspace, err := workspaceAt(db, r.sourcePath)
+		_, _, _, isWorkspace, err := workspaceAt(db, r.sourcePath)
 		if err != nil {
 			return fmt.Errorf("prune workspace repos: %w", err)
 		}
@@ -231,16 +242,25 @@ AND NOT EXISTS (SELECT 1 FROM workspaces WHERE workspaces.repo = repos.name);`, 
 }
 
 // normalizeRepoPath resolves symlinks and returns a clean absolute path.
-// This ensures consistent path matching regardless of how the path was accessed.
-func normalizeRepoPath(path string) string {
+// Symlinks are resolved before any lexical cleaning so paths such as
+// "ws-001/link/.." follow the symlink before applying "..", and
+// "ws-001/missing/.." fails instead of lexically collapsing to "ws-001".
+//
+// When path does not exist on disk and contains no ".." components (for
+// example a recorded row whose directory was removed or a synthetic path),
+// it falls back to lexical absolute cleaning.
+func normalizeRepoPath(path string) (string, error) {
 	if path == "" {
-		return ""
+		return "", nil
 	}
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
+	if resolved, err := paths.ResolveRealPath(path); err == nil {
+		return resolved, nil
+	} else if paths.HasParentSegment(path) {
+		return "", err
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
 	}
-	return filepath.Clean(path)
+	return filepath.Clean(abs), nil
 }

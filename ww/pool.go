@@ -272,21 +272,31 @@ func (p *Pool) Acquire(repoPath string, opts AcquireOptions) (string, error) {
 	// Resolve the revision in the source repo first. This is necessary because
 	// symbolic refs like "@" have different meanings in the workspace vs source.
 	//
-	// The source repo's own working copy can be stale — a rewrite issued from
-	// a workspace does that to it — and then this resolution fails and a
-	// symbolic rev falls through to be resolved in the workspace instead,
-	// which is the mis-parenting the paragraph above warns about. Recovering
-	// the way a pool workspace is recovered is not open to us here. Not
-	// because update-stale would lose their edits — it would not, it keeps
-	// them in a divergent commit — but because it wipes the working copy on
-	// the way, taking the untracked files with it. In a pool workspace that
-	// is the point, since a release deletes them anyway; in the operator's
-	// own checkout it is their build output, their editor state, their
-	// .envrc.secrets. The fallback is knowingly accepted.
+	// Revisions that do not reference "@" (such as trunk(), main, or a commit
+	// or change ID) resolve via ResolveChangeID (--ignore-working-copy), so
+	// they pin the change ID across rewrites while neither snapshotting the
+	// source repo nor failing when the source repo's working copy is stale.
+	//
+	// For revisions that do reference "@", the source repo's own working copy
+	// can be stale — a rewrite issued from a workspace does that to it — and
+	// then this resolution fails and a symbolic rev falls through to be
+	// resolved in the workspace instead, which is the mis-parenting the
+	// paragraph above warns about. Recovering the way a pool workspace is
+	// recovered is not open to us here. Not because update-stale would lose
+	// their edits — it would not, it keeps them in a divergent commit — but
+	// because it wipes the working copy on the way, taking the untracked files
+	// with it. In a pool workspace that is the point, since a release deletes
+	// them anyway; in the operator's own checkout it is their build output,
+	// their editor state, their .envrc.secrets. The fallback is knowingly
+	// accepted.
 	resolve := func(rev string) string {
 		var resolved string
 		if err := run.run(PhaseResolve, func() error {
 			var err error
+			if !RevReferencesWorkingCopy(rev) {
+				resolved, err = p.jj.ResolveChangeID(repoPath, rev)
+				return err
+			}
 			resolved, err = p.jj.ChangeIDAt(repoPath, rev)
 			return err
 		}); err != nil {
@@ -437,14 +447,32 @@ func (p *Pool) Release(wsPath string) error {
 // runOnRelease). A failure there fails the release and leaves the workspace
 // held, as a failing on-create fails an acquire.
 func (p *Pool) releaseToAvailable(wsPath string) error {
-	if err := p.runOnRelease(wsPath); err != nil {
+	resolved, err := paths.ResolveRealPath(wsPath)
+	if err != nil {
+		return fmt.Errorf("resolve workspace path %s: %w", wsPath, err)
+	}
+	_, storedPath, repoPath, found, err := p.store.WorkspaceAt(resolved)
+	if err != nil {
+		return fmt.Errorf("find workspace's repo: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("workspace not found: %s", wsPath)
+	}
+	resolvedStored, err := paths.ResolveRealPath(storedPath)
+	if err != nil {
+		return fmt.Errorf("resolve stored workspace path %s: %w", storedPath, err)
+	}
+	if resolvedStored != resolved {
+		return fmt.Errorf("workspace path mismatch: %s resolves to %s, stored workspace resolves to %s", wsPath, resolved, resolvedStored)
+	}
+	if err := p.runOnRelease(storedPath, repoPath); err != nil {
 		return err
 	}
-	err := p.withFreshWorkingCopy(wsPath, nil, "", func() error {
-		if err := cleanUntracked(p.jj, wsPath); err != nil {
+	err = p.withFreshWorkingCopy(storedPath, nil, "", func() error {
+		if err := cleanUntracked(p.jj, storedPath); err != nil {
 			return fmt.Errorf("clean untracked: %w", err)
 		}
-		if _, err := p.jj.NewChange(wsPath, "trunk()"); err != nil {
+		if _, err := p.jj.NewChange(storedPath, "trunk()"); err != nil {
 			return fmt.Errorf("jj new trunk(): %w", err)
 		}
 		return nil
@@ -453,8 +481,7 @@ func (p *Pool) releaseToAvailable(wsPath string) error {
 		return err
 	}
 
-	wsPath = paths.NormalizePath(wsPath)
-	if err := p.store.ReleaseWorkspace(wsPath, time.Now()); err != nil {
+	if err := p.store.ReleaseWorkspace(storedPath, time.Now()); err != nil {
 		return fmt.Errorf("release workspace: %w", err)
 	}
 	return nil
@@ -464,17 +491,9 @@ func (p *Pool) releaseToAvailable(wsPath string) error {
 // on every release, before the release cleans it: the script sees the
 // workspace as its holder left it, untracked files and all, so it can clear
 // what the session made outside the workspace that only the workspace's own
-// state can find (this repo's removes the session's build output from the
-// scratch volume, at paths named for the workspace). The configuration is
-// the source repo's, as on-create's is, since a workspace is never a repo.
-func (p *Pool) runOnRelease(wsPath string) error {
-	_, repoPath, found, err := p.store.WorkspaceAt(wsPath)
-	if err != nil {
-		return fmt.Errorf("find workspace's repo: %w", err)
-	}
-	if !found {
-		return fmt.Errorf("workspace not found: %s", wsPath)
-	}
+// state can find. The configuration is the source repo's, as on-create's is,
+// since a workspace is never a repo.
+func (p *Pool) runOnRelease(wsPath, repoPath string) error {
 	cfg, err := config.Load(repoPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -629,6 +648,50 @@ func isMissingRevisionError(err error) bool {
 	return strings.Contains(lower, "doesn't exist") || strings.Contains(lower, "does not exist")
 }
 
+// RevReferencesWorkingCopy reports whether a jj revset references the local
+// working copy (@). It ignores @ inside single- or double-quoted string
+// literals and @ preceded by an ASCII letter, digit, underscore, or closing
+// quote (such as main@origin, ws-001@, or "my ws"@), while recognizing @ at
+// the start of the revset or after operators such as "..", "-", "|", "(", or
+// whitespace.
+//
+// Inspection is purely lexical: user-defined revset aliases that expand to @
+// are not expanded or detected.
+func RevReferencesWorkingCopy(rev string) bool {
+	for i := 0; i < len(rev); i++ {
+		switch rev[i] {
+		case '"':
+			for i++; i < len(rev); i++ {
+				if rev[i] == '\\' && i+1 < len(rev) {
+					i++
+					continue
+				}
+				if rev[i] == '"' {
+					break
+				}
+			}
+		case '\'':
+			for i++; i < len(rev); i++ {
+				if rev[i] == '\'' {
+					break
+				}
+			}
+		case '@':
+			if i == 0 || !isRevIdentBeforeAt(rev[i-1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isRevIdentBeforeAt(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '"' || b == '\''
+}
+
 func looksLikeChangeID(rev string) bool {
 	if len(rev) < 12 {
 		return false
@@ -727,7 +790,7 @@ func (p *Pool) Locate(path string) (Location, error) {
 
 // locateRoot is Locate for a path already resolved to its jj workspace root.
 func (p *Pool) locateRoot(root string) (Location, error) {
-	name, sourcePath, found, err := p.store.WorkspaceAt(root)
+	name, _, sourcePath, found, err := p.store.WorkspaceAt(root)
 	if err != nil {
 		return Location{}, err
 	}

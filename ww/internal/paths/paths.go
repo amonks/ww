@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -40,6 +41,40 @@ func NormalizePath(path string) string {
 		return path
 	}
 	return path
+}
+
+// ResolveRealPath resolves symlinks and relative segments in p without
+// lexically collapsing ".." first. Unlike calling filepath.Abs before
+// filepath.EvalSymlinks, "ws-001/link/.." follows "link" before applying ".."
+// and "ws-001/missing/.." fails instead of collapsing to "ws-001".
+func ResolveRealPath(p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("path is empty")
+	}
+	raw := p
+	if !filepath.IsAbs(raw) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		realCwd, err := filepath.EvalSymlinks(cwd)
+		if err != nil {
+			return "", err
+		}
+		raw = realCwd + string(os.PathSeparator) + raw
+	}
+	resolved, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(resolved)
+}
+
+// HasParentSegment reports whether p contains a ".." path component.
+func HasParentSegment(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, func(r rune) bool {
+		return r == '/' || r == os.PathSeparator
+	}), "..")
 }
 
 // DefaultStateDir returns the default ww state directory.

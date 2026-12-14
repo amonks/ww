@@ -1498,3 +1498,400 @@ func TestPool_SetPurpose(t *testing.T) {
 		t.Errorf("set purpose on an unknown path = %v, want ErrWorkspaceNotAcquired", err)
 	}
 }
+
+func TestRevReferencesWorkingCopy(t *testing.T) {
+	cases := []struct {
+		rev  string
+		want bool
+	}{
+		// References the local working copy @.
+		{"@", true},
+		{"@-", true},
+		{"@--", true},
+		{"main..@", true},
+		{"main::@", true},
+		{"all()-@", true},
+		{"(@)", true},
+		{"a|@", true},
+		{"a+@", true},
+		{"a~@", true},
+		{"a&@", true},
+		{" @", true},
+		{"ws-001@..@", true},
+		{`description("foo") | @`, true},
+		{`description("a\"") | @`, true},
+		{`description("a\\") | @`, true},
+		{`description('@') | @`, true},
+
+		// Does not reference the local working copy.
+		{"", false},
+		{"trunk()", false},
+		{"main", false},
+		{"root()", false},
+		{"main@origin", false},
+		{"ws-001@", false},
+		{"my-ws@", false},
+		{"foo_bar@", false},
+		{"foo_@", false},
+		{"foo.bar@", false},
+		{`description("@")`, false},
+		{`description('@')`, false},
+		{`"@"`, false},
+		{`'@'`, false},
+		{`"my ws"@`, false},
+		{`'my ws'@`, false},
+		{"change_id(deadbeefdead)", false},
+		{"commit_id(0000000000000000000000000000000000000000)", false},
+	}
+
+	for _, tc := range cases {
+		if got := ww.RevReferencesWorkingCopy(tc.rev); got != tc.want {
+			t.Errorf("RevReferencesWorkingCopy(%q) = %v, want %v", tc.rev, got, tc.want)
+		}
+	}
+}
+
+// Release resolves its path argument canonically — handling trailing slashes,
+// relative paths, symlinks to a workspace, and resolved paths into a symlinked
+// workspaces directory — so cleaning on disk and updating the state row always
+// agree on the workspace. An unmanaged path fails before touching disk.
+func TestPool_Release_NonCanonicalPaths(t *testing.T) {
+	t.Run("trailing slash", func(t *testing.T) {
+		repoPath, pool := setupPool(t)
+		wsPath, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".gitignore"), []byte("junk\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "junk"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := pool.Release(wsPath + string(filepath.Separator)); err != nil {
+			t.Fatalf("release with trailing slash: %v", err)
+		}
+		list, err := pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 || list[0].Status != ww.StatusAvailable {
+			t.Fatalf("after trailing-slash release: got %+v, want 1 available workspace", list)
+		}
+		if _, err := os.Stat(filepath.Join(wsPath, "junk")); !os.IsNotExist(err) {
+			t.Fatalf("expected untracked file cleaned, stat err = %v", err)
+		}
+	})
+
+	t.Run("relative path", func(t *testing.T) {
+		repoPath, pool := setupPool(t)
+		wsPath, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		t.Chdir(filepath.Dir(wsPath))
+
+		if err := pool.Release("./" + filepath.Base(wsPath)); err != nil {
+			t.Fatalf("release with relative path: %v", err)
+		}
+		list, err := pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 || list[0].Status != ww.StatusAvailable {
+			t.Fatalf("after relative-path release: got %+v, want 1 available workspace", list)
+		}
+	})
+
+	t.Run("symlink to workspace", func(t *testing.T) {
+		repoPath, pool := setupPool(t)
+		wsPath, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, ".gitignore"), []byte("junk\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsPath, "junk"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(t.TempDir(), "custom-link-name")
+		if err := os.Symlink(wsPath, link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		if err := pool.Release(link); err != nil {
+			t.Fatalf("release via symlink: %v", err)
+		}
+		list, err := pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 || list[0].Status != ww.StatusAvailable {
+			t.Fatalf("after symlink release: got %+v, want 1 available workspace", list)
+		}
+		if _, err := os.Stat(filepath.Join(wsPath, "junk")); !os.IsNotExist(err) {
+			t.Fatalf("expected untracked file cleaned via canonical path, stat err = %v", err)
+		}
+	})
+
+	t.Run("resolved path for symlinked workspaces dir", func(t *testing.T) {
+		repoPath := setupTestRepo(t)
+		pool := openTempPool(t, workspacesDirs(t)["symlinked"])
+
+		wsPath, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		resolved, err := filepath.EvalSymlinks(wsPath)
+		if err != nil {
+			t.Fatalf("eval symlinks: %v", err)
+		}
+		if resolved == wsPath {
+			t.Fatalf("expected symlinked workspace path %q to differ from resolved %q", wsPath, resolved)
+		}
+
+		if err := pool.Release(resolved); err != nil {
+			t.Fatalf("release via resolved path: %v", err)
+		}
+		list, err := pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 || list[0].Status != ww.StatusAvailable {
+			t.Fatalf("after resolved-path release: got %+v, want 1 available workspace", list)
+		}
+	})
+
+	t.Run("unmanaged path does not touch disk", func(t *testing.T) {
+		_, pool := setupPool(t)
+		dir := t.TempDir()
+		keep := filepath.Join(dir, "keep.txt")
+		if err := os.WriteFile(keep, []byte("precious"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		err := pool.Release(dir)
+		if err == nil || !strings.Contains(err.Error(), "workspace not found") {
+			t.Fatalf("release of unmanaged path: got %v, want workspace not found", err)
+		}
+		if data, err := os.ReadFile(keep); err != nil || string(data) != "precious" {
+			t.Fatalf("unmanaged directory was modified: err=%v data=%q", err, data)
+		}
+	})
+
+	t.Run("symlink before dotdot releases symlink target", func(t *testing.T) {
+		repoPath, pool := setupPool(t)
+		ws1, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire ws1: %v", err)
+		}
+		ws2, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire ws2: %v", err)
+		}
+		ws2Sub := filepath.Join(ws2, "sub")
+		if err := os.MkdirAll(ws2Sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ws2Sub, filepath.Join(ws1, "link")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Absolute ws-001/link/.. resolves via link -> ws-002/sub -> ws-002.
+		viaLink := ws1 + string(filepath.Separator) + "link" + string(filepath.Separator) + ".."
+		if err := pool.Release(viaLink); err != nil {
+			t.Fatalf("release %q: %v", viaLink, err)
+		}
+		list, err := pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		statuses := map[string]ww.Status{}
+		for _, item := range list {
+			statuses[item.Name] = item.Status
+		}
+		if statuses["ws-001"] != ww.StatusAcquired || statuses["ws-002"] != ww.StatusAvailable {
+			t.Fatalf("after ws-001/link/.. release: got %v, want ws-001 acquired and ws-002 available", statuses)
+		}
+
+		// Re-acquire ws-002 and verify the same behavior with a relative path.
+		reacquired, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil || reacquired != ws2 {
+			t.Fatalf("reacquire ws2: got %q, %v", reacquired, err)
+		}
+		if err := os.MkdirAll(ws2Sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(filepath.Dir(ws1))
+		relViaLink := filepath.Base(ws1) + string(filepath.Separator) + "link" + string(filepath.Separator) + ".."
+		if err := pool.Release(relViaLink); err != nil {
+			t.Fatalf("release relative %q: %v", relViaLink, err)
+		}
+		list, err = pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		for _, item := range list {
+			statuses[item.Name] = item.Status
+		}
+		if statuses["ws-001"] != ww.StatusAcquired || statuses["ws-002"] != ww.StatusAvailable {
+			t.Fatalf("after relative ws-001/link/.. release: got %v, want ws-001 acquired and ws-002 available", statuses)
+		}
+	})
+
+	t.Run("missing component before dotdot fails without releasing", func(t *testing.T) {
+		repoPath, pool := setupPool(t)
+		ws1, err := pool.Acquire(repoPath, acquireOptions())
+		if err != nil {
+			t.Fatalf("acquire ws1: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws1, "keep.txt"), []byte("stay"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		viaMissing := ws1 + string(filepath.Separator) + "missing" + string(filepath.Separator) + ".."
+		if err := pool.Release(viaMissing); err == nil {
+			t.Fatalf("release %q succeeded unexpectedly", viaMissing)
+		}
+		list, err := pool.List(repoPath)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		if len(list) != 1 || list[0].Status != ww.StatusAcquired {
+			t.Fatalf("after failed release: got %+v, want ws-001 still acquired", list)
+		}
+		if data, err := os.ReadFile(filepath.Join(ws1, "keep.txt")); err != nil || string(data) != "stay" {
+			t.Fatalf("ws-001 was modified after failed release: err=%v data=%q", err, data)
+		}
+	})
+}
+
+// Acquiring a revision that does not reference @ (such as main or trunk())
+// resolves with --ignore-working-copy via ResolveChangeID, so reusing a parked
+// workspace succeeds even when the source repo's working copy is stale.
+//
+// Growing the pool on a stale source repo still fails in PhaseWorkspaceAdd
+// because `jj workspace add` refuses --ignore-working-copy and attempts to
+// snapshot the source repo.
+func TestPool_Acquire_NonWorkingCopyRevOnStaleSourceRepo(t *testing.T) {
+	repoPath, pool := setupPoolWithMain(t)
+
+	ws1, err := pool.Acquire(repoPath, acquireOptions())
+	if err != nil {
+		t.Fatalf("acquire ws1: %v", err)
+	}
+	ws2, err := pool.Acquire(repoPath, acquireOptions())
+	if err != nil {
+		t.Fatalf("acquire ws2: %v", err)
+	}
+	if err := pool.Release(ws1); err != nil {
+		t.Fatalf("release ws1: %v", err)
+	}
+
+	// Make the source repo stale by rebasing default@ from ws2.
+	runJJ(t, ws2, "rebase", "-r", "default@", "-d", "root()")
+	requireStale(t, repoPath)
+
+	var resolveErr error
+	var sawResolve bool
+	reacquired, err := pool.Acquire(repoPath, ww.AcquireOptions{
+		Purpose: "from stale source",
+		Rev:     "main",
+		Step: func(phase ww.Phase, fn func() error) error {
+			err := fn()
+			if phase == ww.PhaseResolve {
+				sawResolve = true
+				resolveErr = err
+			}
+			return err
+		},
+	})
+	if err != nil {
+		t.Fatalf("acquire --rev main on stale source repo: %v", err)
+	}
+	if reacquired != ws1 {
+		t.Fatalf("expected reuse of %s, got %s", ws1, reacquired)
+	}
+	if !sawResolve || resolveErr != nil {
+		t.Fatalf("PhaseResolve saw=%v err=%v, want saw=true err=nil", sawResolve, resolveErr)
+	}
+
+	client := jj.New()
+	parentID, err := client.ChangeIDAt(reacquired, "@-")
+	if err != nil {
+		t.Fatalf("parent change id: %v", err)
+	}
+	mainID, err := client.ChangeIDAt(reacquired, "main")
+	if err != nil {
+		t.Fatalf("main change id: %v", err)
+	}
+	if parentID != mainID {
+		t.Fatalf("parent = %s, want main (%s)", parentID, mainID)
+	}
+
+	// With both workspaces held, growing the pool hits PhaseWorkspaceAdd, which
+	// fails on the stale source repo and rolls back its claimed row cleanly.
+	var sawAdd bool
+	if _, err := pool.Acquire(repoPath, ww.AcquireOptions{
+		Purpose: "grow on stale source",
+		Rev:     "main",
+		Step: func(phase ww.Phase, fn func() error) error {
+			if phase == ww.PhaseWorkspaceAdd {
+				sawAdd = true
+			}
+			return fn()
+		},
+	}); err == nil {
+		t.Fatal("expected acquire growing pool on stale source repo to fail")
+	} else if !sawAdd {
+		t.Fatalf("expected failure in PhaseWorkspaceAdd, got %v without PhaseWorkspaceAdd", err)
+	}
+	list, err := pool.List(repoPath)
+	if err != nil {
+		t.Fatalf("list after failed grow: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected failed grow to roll back its row, got %d workspaces", len(list))
+	}
+}
+
+// Non-@ acquires resolve via --ignore-working-copy so they do not snapshot
+// edits sitting on disk in the source repo.
+func TestPool_Acquire_NonWorkingCopyRevDoesNotSnapshotSource(t *testing.T) {
+	repoPath, pool := setupPoolWithMain(t)
+	ws1, err := pool.Acquire(repoPath, acquireOptions())
+	if err != nil {
+		t.Fatalf("acquire ws1: %v", err)
+	}
+	if err := pool.Release(ws1); err != nil {
+		t.Fatalf("release ws1: %v", err)
+	}
+
+	client := jj.New()
+	beforeCommit, err := client.ResolveCommitID(repoPath, "@")
+	if err != nil {
+		t.Fatalf("resolve source @: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "unsnapshotted.txt"), []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reacquired, err := pool.Acquire(repoPath, ww.AcquireOptions{
+		Purpose: "no source snapshot",
+		Rev:     "main",
+	})
+	if err != nil {
+		t.Fatalf("acquire --rev main: %v", err)
+	}
+	defer pool.Release(reacquired)
+
+	afterCommit, err := client.ResolveCommitID(repoPath, "@")
+	if err != nil {
+		t.Fatalf("resolve source @ after acquire: %v", err)
+	}
+	if afterCommit != beforeCommit {
+		t.Errorf("source @ commit changed from %s to %s: non-@ acquire snapshotted the source repo", beforeCommit, afterCommit)
+	}
+}

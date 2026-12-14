@@ -23,9 +23,10 @@ const (
 	PhaseWorkspaceAdd Phase = "workspace_add"
 
 	// PhaseResolve resolves the requested revision in the source repo.
-	// That is a `jj log` there, which snapshots the source repo's working
-	// copy first. A failure is not fatal: the acquire goes on with the
-	// revision as given.
+	// Revisions that reference @ run `jj log` (snapshotting the source repo's
+	// working copy); other revisions read with `--ignore-working-copy` so a
+	// stale source repo does not block them. A failure is not fatal: the
+	// acquire goes on with the revision as given.
 	PhaseResolve Phase = "resolve"
 
 	// PhaseNewChange runs `jj new` in the workspace, and `jj describe` when

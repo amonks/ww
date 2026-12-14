@@ -22,7 +22,7 @@ func (s *Store) GetOrCreateRepoName(sourcePath string) (string, error) {
 	return db.GetOrCreateRepoName(s.db, sourcePath)
 }
 
-func (s *Store) WorkspaceAt(wsPath string) (name, sourcePath string, found bool, err error) {
+func (s *Store) WorkspaceAt(wsPath string) (name, storedPath, sourcePath string, found bool, err error) {
 	return db.WorkspaceAt(s.db, wsPath)
 }
 
