@@ -2,6 +2,7 @@ package ww
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -46,17 +47,38 @@ func (s *Store) FindAvailableWorkspace(repoName string) (*WorkspaceInfo, error) 
 // AcquireAvailableWorkspace claims the first available workspace for an
 // acquire, stamping its purpose, revision, holder, and acquire instant. It
 // leaves created_at alone: a workspace is created once, by InsertWorkspace,
-// however many times it is acquired.
+// however many times it is acquired. Nil means none is available.
 func (s *Store) AcquireAvailableWorkspace(repoName string, ws WorkspaceInfo) (*WorkspaceInfo, error) {
-	row := s.db.QueryRow(`UPDATE workspaces
-		SET purpose = ?, rev = ?, status = ?, acquired_by_pid = ?,
-			updated_at = ?, acquired_at = ?
-		WHERE repo = ? AND name = (
+	return s.claimAvailable(repoName, `(
 			SELECT name FROM workspaces WHERE repo = ? AND status = ?
 			ORDER BY name LIMIT 1
-		) AND status = ?
-		RETURNING name, path, purpose, rev, status, acquired_by_pid,
-			provisioned, created_at, updated_at, acquired_at;`,
+		)`, []any{repoName, StatusAvailable}, ws)
+}
+
+// AcquireNamedWorkspace is AcquireAvailableWorkspace for the one workspace
+// called name, in one statement, so of two callers after it one gets it.
+// ErrWorkspaceAcquired means it is out, and names what for;
+// ErrWorkspaceNotFound that the pool has no such workspace.
+func (s *Store) AcquireNamedWorkspace(repoName, name string, ws WorkspaceInfo) (*WorkspaceInfo, error) {
+	claimed, err := s.claimAvailable(repoName, `?`, []any{name}, ws)
+	if err != nil || claimed != nil {
+		return claimed, err
+	}
+	var purpose string
+	err = s.db.QueryRow(`SELECT purpose FROM workspaces WHERE repo = ? AND name = ?;`, repoName, name).Scan(&purpose)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %s", ErrWorkspaceNotFound, name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("acquire workspace %s: %w", name, err)
+	}
+	return nil, fmt.Errorf("%w: %s is held for %q", ErrWorkspaceAcquired, name, purpose)
+}
+
+// claimAvailable marks the available workspace that nameExpr (with its
+// arguments) selects acquired, as ws describes; nil when it selects none.
+func (s *Store) claimAvailable(repoName, nameExpr string, nameArgs []any, ws WorkspaceInfo) (*WorkspaceInfo, error) {
+	args := []any{
 		ws.Purpose,
 		ws.Rev,
 		ws.Status,
@@ -64,14 +86,19 @@ func (s *Store) AcquireAvailableWorkspace(repoName string, ws WorkspaceInfo) (*W
 		formatWorkspaceTime(ws.UpdatedAt),
 		formatOptionalWorkspaceTime(ws.AcquiredAt),
 		repoName,
-		repoName,
-		StatusAvailable,
-		StatusAvailable,
-	)
+	}
+	args = append(args, nameArgs...)
+	args = append(args, StatusAvailable)
+	row := s.db.QueryRow(`UPDATE workspaces
+		SET purpose = ?, rev = ?, status = ?, acquired_by_pid = ?,
+			updated_at = ?, acquired_at = ?
+		WHERE repo = ? AND name = `+nameExpr+` AND status = ?
+		RETURNING name, path, purpose, rev, status, acquired_by_pid,
+			provisioned, created_at, updated_at, acquired_at;`, args...)
 
 	updated, err := scanWorkspace(row, repoName, false)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("acquire available workspace: %w", err)

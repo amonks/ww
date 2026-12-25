@@ -348,6 +348,106 @@ func TestPool_Acquire_ReusesAvailableWorkspace(t *testing.T) {
 	}
 }
 
+// An acquire by name takes that workspace though an earlier one is free,
+// refuses one that is out — leaving its holder alone, and naming what it is
+// held for — and never creates one the pool doesn't have.
+func TestPool_Acquire_ByName(t *testing.T) {
+	repoPath, pool := setupPoolWithMain(t)
+	first, err := pool.Acquire(repoPath, acquireOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := pool.Acquire(repoPath, acquireOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := workspaceName(t, pool, second)
+	named := ww.AcquireOptions{Name: name, Rev: "trunk()", Purpose: "back again"}
+
+	if _, err := pool.Acquire(repoPath, named); !errors.Is(err, ww.ErrWorkspaceAcquired) || !strings.Contains(err.Error(), "test purpose") {
+		t.Fatalf("acquiring a held workspace = %v, want ErrWorkspaceAcquired naming its purpose", err)
+	}
+	for _, path := range []string{first, second} {
+		if err := pool.Release(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := pool.Acquire(repoPath, named)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != second {
+		t.Errorf("acquired %s, want %s", got, second)
+	}
+
+	if _, err := pool.Acquire(repoPath, ww.AcquireOptions{Name: "ws-099", Purpose: "nowhere"}); !errors.Is(err, ww.ErrWorkspaceNotFound) {
+		t.Errorf("acquiring an unknown workspace = %v, want ErrWorkspaceNotFound", err)
+	}
+	list, err := pool.List(repoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Name != name || list[0].Purpose != "back again" || list[1].Status != ww.StatusAvailable {
+		t.Errorf("pool = %+v, want %s held for the named acquire and the other free", list, name)
+	}
+}
+
+// A holder back in the workspace it had starts on trunk as it stands: what
+// it landed from there, and what landed since, and nothing it left behind.
+func TestPool_Acquire_ByNameStartsOnTrunk(t *testing.T) {
+	repoPath, pool := setupPoolWithMain(t)
+	// With no remote, trunk() would be the root commit.
+	runJJ(t, repoPath, "config", "set", "--repo", `revset-aliases."trunk()"`, "main")
+	trunk := func(purpose string) string {
+		t.Helper()
+		path, err := pool.Acquire(repoPath, ww.AcquireOptions{Rev: "trunk()", Purpose: purpose})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	land := func(path, file string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(path, file), []byte(file+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runJJ(t, path, "describe", "-m", "add "+file)
+		runJJ(t, path, "bookmark", "set", "main", "-r", "@")
+		runJJ(t, path, "new")
+	}
+	mine, other := trunk("mine"), trunk("other")
+	name := workspaceName(t, pool, mine)
+	land(mine, "mine.txt")
+	if err := pool.Release(mine); err != nil {
+		t.Fatal(err)
+	}
+	runJJ(t, other, "new", "main")
+	land(other, "since.txt")
+
+	got, err := pool.Acquire(repoPath, ww.AcquireOptions{Name: name, Rev: "trunk()", Purpose: "back"})
+	if err != nil || got != mine {
+		t.Fatalf("acquired %q, %v; want %s", got, err, mine)
+	}
+	id := func(rev string) string {
+		t.Helper()
+		cmd := exec.Command("jj", "log", "--no-graph", "-r", rev, "-T", "commit_id ++ ' ' ++ empty")
+		cmd.Dir = got
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if id("@-") != id("main") || !strings.HasSuffix(id("@"), "true") {
+		t.Errorf("@- = %s, want main, %s, beneath an empty change (@ = %s)", id("@-"), id("main"), id("@"))
+	}
+	for _, file := range []string{"f.txt", "mine.txt", "since.txt"} {
+		if _, err := os.Stat(filepath.Join(got, file)); err != nil {
+			t.Errorf("%s: %v", file, err)
+		}
+	}
+}
+
 // A workspace's creation time is when it was created, and acquiring it again
 // does not rewrite it: each acquire stamps its own instant, each release its
 // own, and Since follows whichever the workspace is in now.

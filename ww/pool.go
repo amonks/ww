@@ -115,6 +115,13 @@ type AcquireOptions struct {
 	// It must be a single-line string.
 	Purpose string
 
+	// Name, when set, acquires that workspace and no other, for a caller
+	// whose work is tied to the workspace's path. One that is out fails the
+	// acquire with ErrWorkspaceAcquired rather than waiting for it, and one
+	// the pool doesn't have with ErrWorkspaceNotFound rather than creating
+	// it. Empty takes whichever is available, or a new one.
+	Name string
+
 	// NewChangeMessage is an optional description to apply when a new change
 	// is created because the requested revision is immutable.
 	NewChangeMessage string
@@ -152,7 +159,8 @@ func ValidateAcquirePurpose(purpose string) error {
 // Acquire obtains a workspace from the pool for the given repository.
 //
 // If an available workspace exists, it will be reused. Otherwise, a new
-// workspace is created. The workspace is checked out to a new change based on
+// workspace is created. opts.Name asks for one workspace instead of
+// whichever is available. The workspace is checked out to a new change based on
 // the specified revision (or @ by default).
 //
 // The returned path is the root directory of the acquired workspace.
@@ -207,7 +215,7 @@ func (p *Pool) Acquire(repoPath string, opts AcquireOptions) (string, error) {
 		}
 
 		now := time.Now()
-		available, err := p.store.AcquireAvailableWorkspace(repoName, WorkspaceInfo{
+		hold := WorkspaceInfo{
 			Repo:          repoName,
 			Purpose:       opts.Purpose,
 			Rev:           opts.Rev,
@@ -215,7 +223,13 @@ func (p *Pool) Acquire(repoPath string, opts AcquireOptions) (string, error) {
 			AcquiredByPID: os.Getpid(),
 			AcquiredAt:    now,
 			UpdatedAt:     now,
-		})
+		}
+		var available *WorkspaceInfo
+		if opts.Name != "" {
+			available, err = p.store.AcquireNamedWorkspace(repoName, opts.Name, hold)
+		} else {
+			available, err = p.store.AcquireAvailableWorkspace(repoName, hold)
+		}
 		if err != nil {
 			return err
 		}
