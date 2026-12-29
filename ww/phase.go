@@ -39,7 +39,7 @@ const (
 	PhaseUpdateStale Phase = "update_stale"
 
 	// PhaseOnCreate loads the configuration and runs its on-create script.
-	// It runs on every acquire but one with SkipHooks set.
+	// It runs on every acquire.
 	PhaseOnCreate Phase = "on_create"
 )
 

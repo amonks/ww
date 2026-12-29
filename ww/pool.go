@@ -67,14 +67,6 @@ func OpenWithOptions(opts Options) (*Pool, error) {
 		return nil, err
 	}
 
-	// Attempt auto-migration from incrementum's state database,
-	// but only when using default paths (not custom test dirs).
-	if opts.StateDir == "" && opts.WorkspacesDir == "" {
-		if err := migrateFromIncrementum(dbStore.SqlDB(), workspacesDir); err != nil {
-			fmt.Fprintf(os.Stderr, "ww: warning: incrementum migration failed: %v\n", err)
-		}
-	}
-
 	pool := NewPool(dbStore.SqlDB(), workspacesDir)
 	pool.SetCloseFunc(dbStore.Close)
 	return pool, nil
@@ -125,11 +117,6 @@ type AcquireOptions struct {
 	// NewChangeMessage is an optional description to apply when a new change
 	// is created because the requested revision is immutable.
 	NewChangeMessage string
-
-	// SkipHooks suppresses on-create hook execution and provisioning marking.
-	// Use this when the workspace content will differ from the main tree
-	// (e.g. the todo store edits to an orphan bookmark immediately after acquire).
-	SkipHooks bool
 
 	// Step, when set, runs each phase of the acquire: Acquire hands it the
 	// phase's name and the work, and Step must call fn exactly once and
@@ -350,29 +337,26 @@ func (p *Pool) Acquire(repoPath string, opts AcquireOptions) (string, error) {
 		}
 	}
 
-	// Load config and run hooks (skipped for non-main-tree acquires like todo store)
-	if !opts.SkipHooks {
-		if err := run.run(PhaseOnCreate, func() error {
-			cfg, err := config.Load(repoPath)
-			if err != nil {
-				return fmt.Errorf("load config: %w", err)
-			}
-			// Run on-create script for every acquire
-			if err := config.RunScript(wsPath, cfg.Workspace.OnCreate); err != nil {
-				return fmt.Errorf("on-create script: %w", err)
-			}
-			return nil
-		}); err != nil {
-			// A repo-level config fault fails every acquire, so leaking
-			// here empties the pool one workspace per attempt.
-			return "", handBack(err)
+	// Load the config and run its on-create script, on every acquire.
+	if err := run.run(PhaseOnCreate, func() error {
+		cfg, err := config.Load(repoPath)
+		if err != nil {
+			return fmt.Errorf("load config: %w", err)
 		}
+		if err := config.RunScript(wsPath, cfg.Workspace.OnCreate); err != nil {
+			return fmt.Errorf("on-create script: %w", err)
+		}
+		return nil
+	}); err != nil {
+		// A repo-level config fault fails every acquire, so leaking
+		// here empties the pool one workspace per attempt.
+		return "", handBack(err)
+	}
 
-		// Mark as provisioned if needed
-		if needsProvision {
-			if err := p.store.MarkWorkspaceProvisioned(repoName, wsName); err != nil {
-				return "", handBack(fmt.Errorf("mark workspace provisioned: %w", err))
-			}
+	// Mark as provisioned if needed
+	if needsProvision {
+		if err := p.store.MarkWorkspaceProvisioned(repoName, wsName); err != nil {
+			return "", handBack(fmt.Errorf("mark workspace provisioned: %w", err))
 		}
 	}
 
@@ -741,34 +725,6 @@ func resolveDBPath(stateDir string) (string, error) {
 	return paths.DefaultDBPath()
 }
 
-// RepoRootFromPath returns the source repo for a path, as Locate does, opening
-// the default pool to answer it.
-func RepoRootFromPath(path string) (string, error) {
-	return RepoRootFromPathWithOptions(path, Options{})
-}
-
-// RepoRootFromPathWithOptions is like RepoRootFromPath with custom options.
-func RepoRootFromPathWithOptions(path string, opts Options) (string, error) {
-	// Outside any jj repo there is nothing to ask the pool, so that is
-	// settled before opening, and perhaps creating, its state.
-	root, err := workspaceRoot(path)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrWorkspaceRootNotFound, err)
-	}
-
-	pool, err := OpenWithOptions(opts)
-	if err != nil {
-		return "", fmt.Errorf("open workspace pool: %w", err)
-	}
-	defer pool.Close()
-
-	loc, err := pool.locateRoot(root)
-	if err != nil {
-		return "", err
-	}
-	return loc.Repo, nil
-}
-
 // Location is where a path sits relative to the pool.
 type Location struct {
 	// Repo is the source repo the path belongs to: the repo every
@@ -881,87 +837,5 @@ func (p *Pool) DestroyAll(repoPath string) error {
 		return errs[0]
 	}
 
-	return nil
-}
-
-// migrateFromIncrementum migrates workspace state from the incrementum database
-// if it exists and the ww database is fresh (has 0 repos).
-func migrateFromIncrementum(wwDB *sql.DB, wwWorkspacesDir string) error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil // silently skip
-	}
-	incrDBPath := filepath.Join(home, ".local", "state", "incrementum", "state.db")
-	if _, err := os.Stat(incrDBPath); os.IsNotExist(err) {
-		return nil
-	}
-
-	// Check if ww DB already has data
-	var count int
-	if err := wwDB.QueryRow("SELECT COUNT(*) FROM repos").Scan(&count); err != nil {
-		return nil
-	}
-	if count > 0 {
-		return nil // already has data, skip migration
-	}
-
-	incrDB, err := sql.Open("sqlite", incrDBPath)
-	if err != nil {
-		return fmt.Errorf("open incrementum db: %w", err)
-	}
-	defer incrDB.Close()
-
-	// Copy repos
-	rows, err := incrDB.Query("SELECT name, source_path FROM repos")
-	if err != nil {
-		return fmt.Errorf("read incrementum repos: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name, sourcePath string
-		if err := rows.Scan(&name, &sourcePath); err != nil {
-			return fmt.Errorf("scan repo: %w", err)
-		}
-		if _, err := wwDB.Exec("INSERT OR IGNORE INTO repos (name, source_path) VALUES (?, ?)", name, sourcePath); err != nil {
-			return fmt.Errorf("insert repo: %w", err)
-		}
-	}
-
-	// Copy workspaces, updating paths
-	incrWorkspacesDir := filepath.Join(home, ".local", "share", "incrementum", "workspaces")
-	wsRows, err := incrDB.Query("SELECT repo, name, path, purpose, rev, status, acquired_by_pid, provisioned, created_at, updated_at, acquired_at FROM workspaces")
-	if err != nil {
-		return fmt.Errorf("read incrementum workspaces: %w", err)
-	}
-	defer wsRows.Close()
-	for wsRows.Next() {
-		var repo, name, path, purpose, rev, status, createdAt, updatedAt, acquiredAt string
-		var acquiredByPID sql.NullInt64
-		var provisioned int
-		if err := wsRows.Scan(&repo, &name, &path, &purpose, &rev, &status, &acquiredByPID, &provisioned, &createdAt, &updatedAt, &acquiredAt); err != nil {
-			return fmt.Errorf("scan workspace: %w", err)
-		}
-		// Update path from incrementum dir to ww dir
-		if strings.HasPrefix(path, incrWorkspacesDir) {
-			path = wwWorkspacesDir + path[len(incrWorkspacesDir):]
-		}
-		if _, err := wwDB.Exec("INSERT OR IGNORE INTO workspaces (repo, name, path, purpose, rev, status, acquired_by_pid, provisioned, created_at, updated_at, acquired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			repo, name, path, purpose, rev, status, acquiredByPID, provisioned, createdAt, updatedAt, acquiredAt); err != nil {
-			return fmt.Errorf("insert workspace: %w", err)
-		}
-	}
-
-	// Move workspace directories
-	if _, err := os.Stat(incrWorkspacesDir); err == nil {
-		if err := os.MkdirAll(filepath.Dir(wwWorkspacesDir), 0755); err != nil {
-			fmt.Fprintf(os.Stderr, "ww: warning: could not create workspace dir: %v\n", err)
-		} else if err := os.Rename(incrWorkspacesDir, wwWorkspacesDir); err != nil {
-			fmt.Fprintf(os.Stderr, "ww: warning: could not move workspace directories: %v\n", err)
-		} else {
-			fmt.Fprintf(os.Stderr, "ww: migrated workspaces from %s to %s\n", incrWorkspacesDir, wwWorkspacesDir)
-		}
-	}
-
-	fmt.Fprintf(os.Stderr, "ww: migrated workspace state from incrementum\n")
 	return nil
 }

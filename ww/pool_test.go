@@ -812,61 +812,6 @@ func TestPool_DefaultOptions(t *testing.T) {
 	}
 }
 
-func TestRepoRootFromPath_Workspace(t *testing.T) {
-	repoPath := setupTestRepo(t)
-	workspacesDir := t.TempDir()
-	workspacesDir, _ = filepath.EvalSymlinks(workspacesDir)
-	stateDir := t.TempDir()
-
-	pool := openPool(t, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
-
-	wsPath, err := pool.Acquire(repoPath, acquireOptions())
-	if err != nil {
-		t.Fatalf("failed to acquire workspace: %v", err)
-	}
-
-	root, err := ww.RepoRootFromPathWithOptions(wsPath, ww.Options{
-		StateDir:      stateDir,
-		WorkspacesDir: workspacesDir,
-	})
-	if err != nil {
-		t.Fatalf("failed to resolve repo root: %v", err)
-	}
-	// RepoRootFromPath returns normalized paths (without macOS /private prefix).
-	if expected := normalizePath(repoPath); root != expected {
-		t.Fatalf("expected repo path %q, got %q", expected, root)
-	}
-}
-
-func TestRepoRootFromPath_Repo(t *testing.T) {
-	repoPath := setupTestRepo(t)
-
-	root, err := ww.RepoRootFromPathWithOptions(repoPath, ww.Options{
-		StateDir:      "",
-		WorkspacesDir: "",
-	})
-	if err != nil {
-		t.Fatalf("failed to resolve repo root: %v", err)
-	}
-	// RepoRootFromPath returns normalized paths (without macOS /private prefix).
-	expected := normalizePath(repoPath)
-	if root != expected {
-		t.Fatalf("expected repo path %q, got %q", expected, root)
-	}
-}
-
-func TestRepoRootFromPath_NotARepo(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	_, err := ww.RepoRootFromPath(tmpDir)
-	if err == nil {
-		t.Fatal("expected error for non-repo directory")
-	}
-}
-
 func TestPool_DestroyAll(t *testing.T) {
 	repoPath, pool := setupPool(t)
 
@@ -1155,30 +1100,6 @@ func TestPool_Acquire_OnCreateHookFailureIsFatal(t *testing.T) {
 	}
 	if list[0].Status != ww.StatusAvailable {
 		t.Fatalf("expected the workspace to be released back to the pool, got status %s", list[0].Status)
-	}
-}
-
-// TestPool_Acquire_SkipHooksSkipsOnCreate documents that SkipHooks callers opt
-// out of per-workspace setup entirely.
-func TestPool_Acquire_SkipHooksSkipsOnCreate(t *testing.T) {
-	repoPath, pool := setupPool(t)
-
-	marker := filepath.Join(t.TempDir(), "runs")
-	t.Setenv("WW_TEST_MARKER", marker)
-	writeHook(t, repoPath, "on-create", `printf 'ran\n' >> "$WW_TEST_MARKER"`)
-
-	opts := acquireOptions()
-	opts.SkipHooks = true
-	wsPath, err := pool.Acquire(repoPath, opts)
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
-	if err := pool.Release(wsPath); err != nil {
-		t.Fatalf("release: %v", err)
-	}
-
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("expected the on-create hook not to run with SkipHooks, marker stat err = %v", err)
 	}
 }
 

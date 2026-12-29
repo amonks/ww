@@ -72,8 +72,7 @@ func TestPool_Acquire_StepsThroughACreate(t *testing.T) {
 	}
 }
 
-// Reusing a parked workspace has nothing to add on disk, and SkipHooks drops
-// the on-create phase along with the hook.
+// Reusing a parked workspace has nothing to add on disk.
 func TestPool_Acquire_StepsThroughAReuse(t *testing.T) {
 	repoPath, pool := setupPoolWithMain(t)
 	wsPath, err := pool.Acquire(repoPath, acquireOptions())
@@ -93,19 +92,6 @@ func TestPool_Acquire_StepsThroughAReuse(t *testing.T) {
 		t.Fatalf("expected the pooled workspace %s, got %s", wsPath, reacquired)
 	}
 	rec.requirePhases(ww.PhaseClaim, ww.PhaseResolve, ww.PhaseNewChange, ww.PhaseOnCreate)
-	if err := pool.Release(reacquired); err != nil {
-		t.Fatalf("release: %v", err)
-	}
-
-	skipping := &phaseRecorder{t: t}
-	opts := skipping.options()
-	opts.SkipHooks = true
-	again, err := pool.Acquire(repoPath, opts)
-	if err != nil {
-		t.Fatalf("acquire with SkipHooks: %v", err)
-	}
-	t.Cleanup(func() { _ = pool.Release(again) })
-	skipping.requirePhases(ww.PhaseClaim, ww.PhaseResolve, ww.PhaseNewChange)
 }
 
 // A stale workspace's recovery is a phase of its own between the new change
